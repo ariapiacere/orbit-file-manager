@@ -16,6 +16,23 @@ namespace OrbitFileManager;
 public partial class App : Application
 {
     private ServiceProvider? _serviceProvider;
+    private bool _showingErrorDialog;
+
+    /// <summary>
+    /// The text of the unexpected-error box. Some exceptions carry an empty message, which used to leave the box
+    /// saying only "An unexpected error occurred:"; the type name and the log folder are always there now.
+    /// </summary>
+    public static string UnexpectedErrorText(Exception exception, string logsFolder)
+    {
+        Exception shown = exception;
+        while (shown is System.Reflection.TargetInvocationException or AggregateException && shown.InnerException is not null)
+            shown = shown.InnerException;
+
+        string message = string.IsNullOrWhiteSpace(shown.Message) ? "(no further details)" : shown.Message.Trim();
+        return "Orbit ran into an unexpected error. It is still running.\n\n" +
+               $"{shown.GetType().Name}: {message}\n\n" +
+               $"The full details are in the log folder:\n{logsFolder}";
+    }
 
     protected override void OnStartup(StartupEventArgs e)
     {
@@ -32,15 +49,42 @@ public partial class App : Application
                 new { from = migration.SourceDirectory, copied = migration.CopiedFiles, favoritesAdded = migration.FavoritesAdded });
         }
 
+        string logsFolder = _serviceProvider.GetRequiredService<AppPathsService>().LogsDirectory;
         DispatcherUnhandledException += (_, args) =>
         {
             logger.Error("App", "Unhandled UI exception.", args.Exception);
-            MessageBox.Show(
-                $"An unexpected error occurred:\n\n{args.Exception.Message}",
-                "Orbit File Manager",
-                MessageBoxButton.OK,
-                MessageBoxImage.Error);
             args.Handled = true;
+
+            // The message box pumps messages, so an error that repeats (in a layout or timer pass) would open one
+            // box on top of another. While one is up, further errors only go to the log.
+            if (_showingErrorDialog)
+                return;
+
+            _showingErrorDialog = true;
+            try
+            {
+                MessageBox.Show(
+                    UnexpectedErrorText(args.Exception, logsFolder),
+                    "Orbit File Manager",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Error);
+            }
+            finally
+            {
+                _showingErrorDialog = false;
+            }
+        };
+
+        // Errors outside the UI thread show no dialog, but they must not vanish without a trace either.
+        TaskScheduler.UnobservedTaskException += (_, args) =>
+        {
+            logger.Error("App", "Unobserved background task exception.", args.Exception);
+            args.SetObserved();
+        };
+        AppDomain.CurrentDomain.UnhandledException += (_, args) =>
+        {
+            if (args.ExceptionObject is Exception ex)
+                logger.Error("App", "Unhandled exception; the app is closing.", ex);
         };
 
         var settingsService = _serviceProvider.GetRequiredService<SettingsService>();

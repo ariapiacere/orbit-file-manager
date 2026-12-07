@@ -48,6 +48,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     private CancellationTokenSource? _operationCts;
     private CancellationTokenSource? _searchCts;
     private CancellationTokenSource? _thumbnailsCts;
+    private BrowserTabViewModel? _thumbnailsTab;
     private BrowserTabViewModel? _subscribedActiveTab;
     private bool _isSyncingNavigation;
     private bool _disposed;
@@ -548,25 +549,50 @@ public partial class MainViewModel : ObservableObject, IDisposable
         foreach (var fav in _favoritesService.LoadFavorites())
             FavoriteItems.Add(fav);
 
-        RefreshDrivesAndTree();
+        // The drives fill in a moment later: reading them waits on every mapped drive's server.
+        _ = RefreshDrivesAndTreeAsync();
         SyncRecentFoldersFromSettings();
     }
 
-    [RelayCommand]
-    public void RefreshDrivesAndTree()
+    /// <summary>
+    /// Rebuilds the drive list and the folder tree from scratch (F5, the hidden-files switch). The drives are read off
+    /// the UI thread: a mapped drive whose server is gone can take many seconds to answer, and the window used to
+    /// freeze for that long at startup and on every F5.
+    /// </summary>
+    public async Task RefreshDrivesAndTreeAsync()
     {
-        Drives.Clear();
-        FolderTreeRoots.Clear();
+        if (_disposed)
+            return;
 
+        int version = ++_driveRefreshVersion;
         bool includeHidden = _settingsService.Current.ShowHiddenFiles;
         bool includeSystem = _settingsService.Current.ShowSystemFiles;
 
-        foreach (DriveEntryItem drive in _browserService.GetConnectedDrives())
+        List<(DriveEntryItem Drive, bool HasChildren)> fresh;
+        try
+        {
+            fresh = await Task.Run(() =>
+                _browserService.GetConnectedDrives()
+                    .Select(d => (d, d.IsReady && _browserService.HasAccessibleSubdirectories(d.RootPath, includeHidden, includeSystem)))
+                    .ToList());
+        }
+        catch (Exception ex)
+        {
+            _logger.Warn("Drives", "Could not read the drives.", ex);
+            return;
+        }
+
+        if (_disposed || version != _driveRefreshVersion)
+            return; // a newer refresh is on its way
+
+        Drives.Clear();
+        FolderTreeRoots.Clear();
+
+        foreach (var (drive, hasChildren) in fresh)
         {
             Drives.Add(drive);
             if (drive.IsReady)
             {
-                bool hasChildren = _browserService.HasAccessibleSubdirectories(drive.RootPath, includeHidden, includeSystem);
                 FolderTreeRoots.Add(new FolderTreeNodeViewModel(
                     drive.DisplayLabel,
                     drive.RootPath,
@@ -966,9 +992,10 @@ public partial class MainViewModel : ObservableObject, IDisposable
     [RelayCommand]
     public async Task RefreshAsync()
     {
-        RefreshDrivesAndTree();
+        Task drives = RefreshDrivesAndTreeAsync(); // an offline mapped drive must not hold up the open folders
         foreach (var tab in GetAllOpenTabs())
             await tab.RefreshAsync(preserveSelection: true);
+        await drives;
 
         StatusMessage = "Refreshed workspace.";
     }
@@ -1104,8 +1131,17 @@ public partial class MainViewModel : ObservableObject, IDisposable
     private void TriggerThumbnailLoadForTab(BrowserTabViewModel tab)
     {
         if (tab.ViewMode != BrowserViewMode.Thumbnails)
+        {
+            // This tab left the Thumbnails view: stop making thumbnails nobody will see.
+            if (ReferenceEquals(_thumbnailsTab, tab))
+            {
+                CancellationHelper.CancelAndClear(ref _thumbnailsCts);
+                _thumbnailsTab = null;
+            }
             return;
+        }
 
+        _thumbnailsTab = tab;
         var cts = CancellationHelper.Replace(ref _thumbnailsCts);
         var snapshot = tab.DisplayedItems.ToList();
         _ = PopulateThumbnailsAsync(snapshot, cts);
@@ -1838,8 +1874,9 @@ public partial class MainViewModel : ObservableObject, IDisposable
         _settingsService.Current.ShowHiddenFiles = ShowHiddenFiles;
         _settingsService.Save();
 
-        RefreshDrivesAndTree();
+        Task drives = RefreshDrivesAndTreeAsync();
         await RefreshAffectedTabsAsync();
+        await drives;
 
         StatusMessage = ShowHiddenFiles ? "Showing hidden files." : "Hidden files concealed.";
     }
@@ -1906,8 +1943,9 @@ public partial class MainViewModel : ObservableObject, IDisposable
         if (previousHidden != _settingsService.Current.ShowHiddenFiles ||
             previousSystem != _settingsService.Current.ShowSystemFiles)
         {
-            RefreshDrivesAndTree();
+            Task drives = RefreshDrivesAndTreeAsync();
             await RefreshAffectedTabsAsync();
+            await drives;
         }
 
         StatusMessage = "Settings saved.";

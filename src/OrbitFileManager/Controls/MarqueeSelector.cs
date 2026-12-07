@@ -12,8 +12,9 @@ namespace OrbitFileManager.Controls;
 /// Rubber-band selection for a file list: dragging draws a rectangle and selects every item it touches.
 /// Ctrl toggles those items against the selection from before the drag, Shift adds them to it.
 /// <para>
-/// Tile views (List, icons, thumbnails) are not virtualized, so item bounds are measured once in items-panel
-/// coordinates, which stay fixed while the list scrolls. Details rows are virtualized and scroll by item, so they
+/// Tile views (List, icons, thumbnails) have tiles of one size, so <see cref="VirtualizingWrapPanel"/> knows every
+/// item's bounds in the whole (unscrolled) layout, including tiles that are not created. The band is kept in those
+/// coordinates, so it stays put while the list scrolls. Details rows are virtualized and scroll by item, so they
 /// are selected as the index range between the row under the anchor and the row under the pointer.
 /// </para>
 /// </summary>
@@ -34,6 +35,7 @@ public sealed class MarqueeSelector
 
     // Tile views
     private readonly Panel? _itemsHost;
+    private readonly VirtualizingWrapPanel? _tiles;
     private readonly Point _anchorInHost;
     private readonly Rect[] _itemBounds = [];
 
@@ -82,7 +84,15 @@ public sealed class MarqueeSelector
         else
         {
             _itemsHost = FindItemsHost(viewport);
-            if (_itemsHost is not null)
+            if (_itemsHost is VirtualizingWrapPanel tiles)
+            {
+                _tiles = tiles;
+                _anchorInHost = list.TranslatePoint(start, tiles) + tiles.ScrollOffset;
+                _itemBounds = new Rect[_items.Count];
+                for (int i = 0; i < _items.Count; i++)
+                    _itemBounds[i] = tiles.ItemBounds(i);
+            }
+            else if (_itemsHost is not null)
             {
                 _anchorInHost = list.TranslatePoint(start, _itemsHost);
                 _itemBounds = new Rect[_items.Count];
@@ -160,9 +170,12 @@ public sealed class MarqueeSelector
         }
         else if (_itemsHost is not null)
         {
-            var hostBand = new Rect(_anchorInHost, _list.TranslatePoint(_pointer, _itemsHost));
+            // Whole-layout coordinates: the host's own plus how far the tiles are scrolled (zero for a plain panel,
+            // which moves itself when it scrolls).
+            Vector scroll = _tiles?.ScrollOffset ?? default;
+            var hostBand = new Rect(_anchorInHost, _list.TranslatePoint(_pointer, _itemsHost) + scroll);
             inBand = i => _itemBounds[i].IntersectsWith(hostBand);
-            band = new Rect(_itemsHost.TranslatePoint(hostBand.TopLeft, _list), _itemsHost.TranslatePoint(hostBand.BottomRight, _list));
+            band = new Rect(_itemsHost.TranslatePoint(hostBand.TopLeft - scroll, _list), _itemsHost.TranslatePoint(hostBand.BottomRight - scroll, _list));
         }
         else
         {

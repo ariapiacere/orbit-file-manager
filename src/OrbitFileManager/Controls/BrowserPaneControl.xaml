@@ -615,6 +615,8 @@
 
                 <!-- 2. LIST VIEW (Multi-Column Vertical Wrap) -->
                 <ListView x:Name="CompactListView"
+                          ScrollViewer.CanContentScroll="True"
+                          VirtualizingPanel.IsVirtualizing="True"
                           Background="Transparent"
                           BorderThickness="0"
                           SelectionMode="Extended"
@@ -637,7 +639,7 @@
                     </ListView.ItemsSource>
                     <ListView.ItemsPanel>
                         <ItemsPanelTemplate>
-                            <WrapPanel Orientation="Vertical" ItemWidth="220" />
+                            <local:VirtualizingWrapPanel Orientation="Vertical" ItemWidth="220" />
                         </ItemsPanelTemplate>
                     </ListView.ItemsPanel>
                     <ListView.ItemTemplate>
@@ -653,6 +655,8 @@
 
                 <!-- 3. SMALL ICONS VIEW -->
                 <ListView x:Name="SmallIconsListView"
+                          ScrollViewer.CanContentScroll="True"
+                          VirtualizingPanel.IsVirtualizing="True"
                           Background="Transparent"
                           BorderThickness="0"
                           SelectionMode="Extended"
@@ -674,7 +678,7 @@
                     </ListView.ItemsSource>
                     <ListView.ItemsPanel>
                         <ItemsPanelTemplate>
-                            <WrapPanel Orientation="Horizontal" ItemWidth="185" ItemHeight="32" />
+                            <local:VirtualizingWrapPanel ItemWidth="185" ItemHeight="32" />
                         </ItemsPanelTemplate>
                     </ListView.ItemsPanel>
                     <ListView.ItemTemplate>
@@ -689,6 +693,8 @@
 
                 <!-- 4. LARGE ICONS VIEW -->
                 <ListView x:Name="LargeIconsListView"
+                          ScrollViewer.CanContentScroll="True"
+                          VirtualizingPanel.IsVirtualizing="True"
                           Background="Transparent"
                           BorderThickness="0"
                           SelectionMode="Extended"
@@ -710,7 +716,7 @@
                     </ListView.ItemsSource>
                     <ListView.ItemsPanel>
                         <ItemsPanelTemplate>
-                            <WrapPanel Orientation="Horizontal" ItemWidth="122" ItemHeight="112" />
+                            <local:VirtualizingWrapPanel ItemWidth="122" ItemHeight="112" />
                         </ItemsPanelTemplate>
                     </ListView.ItemsPanel>
                     <ListView.ItemTemplate>
@@ -726,6 +732,8 @@
 
                 <!-- 5. THUMBNAILS VIEW -->
                 <ListView x:Name="ThumbnailsListView"
+                          ScrollViewer.CanContentScroll="True"
+                          VirtualizingPanel.IsVirtualizing="True"
                           Background="Transparent"
                           BorderThickness="0"
                           SelectionMode="Extended"
@@ -747,7 +755,7 @@
                     </ListView.ItemsSource>
                     <ListView.ItemsPanel>
                         <ItemsPanelTemplate>
-                            <WrapPanel Orientation="Horizontal" ItemWidth="148" ItemHeight="144" />
+                            <local:VirtualizingWrapPanel ItemWidth="148" ItemHeight="144" />
                         </ItemsPanelTemplate>
                     </ListView.ItemsPanel>
                     <ListView.ItemTemplate>

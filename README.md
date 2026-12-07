@@ -6,7 +6,7 @@
 
 ## 1. Architecture & Data Layout
 
-- **UI & Presentation**: Native WPF (`PerMonitorV2` high-DPI aware, virtualized `ListView` / `GridView` / `WrapPanel` templates, runtime Dark/Light `ResourceDictionary` switching, Win32 DWM dark titlebar integration).
+- **UI & Presentation**: Native WPF (`PerMonitorV2` high-DPI aware, virtualized `ListView` / `GridView` and a virtualizing wrap panel for the icon views, runtime Dark/Light `ResourceDictionary` switching, Win32 DWM dark titlebar integration).
 - **MVVM Layer**: `MainViewModel`, `BrowserPaneViewModel`, `BrowserTabViewModel`, and `FolderTreeNodeViewModel` powered by `CommunityToolkit.Mvvm`.
 - **Services Layer**:
   - `FileBrowserService` & `ShellIntegrationService`: Low-allocation `FileSystemEnumerable`, `FileSystemWatcher` external change tracking, `SHGetFileInfo` icons/types, `ShellExecuteEx` native Properties dialog, and Explorer `CF_HDROP` + `Preferred DropEffect` clipboard interop.

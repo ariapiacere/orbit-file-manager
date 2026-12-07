@@ -209,9 +209,7 @@ public partial class BrowserPaneControl : UserControl
             _isSyncingSelection = true;
             try
             {
-                lv.SelectedItems.Clear();
-                foreach (FileEntryItem item in wanted)
-                    lv.SelectedItems.Add(item);
+                ReplaceListSelection(lv, wanted);
             }
             finally
             {
@@ -229,6 +227,40 @@ public partial class BrowserPaneControl : UserControl
             Dispatcher.BeginInvoke(() => FindDescendant<ScrollViewer>(DetailsListView)?.ScrollToLeftEnd(),
                 System.Windows.Threading.DispatcherPriority.ContextIdle);
         }
+    }
+
+    private static readonly System.Reflection.MethodInfo? SetSelectedItemsMethod = typeof(ListBox).GetMethod(
+        "SetSelectedItems", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic,
+        [typeof(System.Collections.IEnumerable)]);
+
+    /// <summary>
+    /// Makes <paramref name="items"/> the list's selection in one step. Adding them to SelectedItems one at a time
+    /// took 1.8 s for 5,000 selected files after a view switch.
+    /// </summary>
+    private static void ReplaceListSelection(ListView lv, List<FileEntryItem> items)
+    {
+        if (items.Count > 1 && items.Count == lv.Items.Count)
+        {
+            lv.SelectAll();
+            return;
+        }
+
+        if (items.Count > 1 && SetSelectedItemsMethod is not null)
+        {
+            try
+            {
+                SetSelectedItemsMethod.Invoke(lv, [items]);
+                return;
+            }
+            catch (System.Reflection.TargetInvocationException)
+            {
+                // fall back to one at a time below
+            }
+        }
+
+        lv.SelectedItems.Clear();
+        foreach (FileEntryItem item in items)
+            lv.SelectedItems.Add(item);
     }
 
     /// <summary>

@@ -7,6 +7,7 @@ using System.Collections.ObjectModel;
 using System.IO;
 using System.Windows;
 using System.Windows.Data;
+using System.Windows.Threading;
 
 namespace OrbitFileManager.ViewModels;
 
@@ -179,8 +180,28 @@ public partial class BrowserTabViewModel : ObservableObject, IDisposable
     partial void OnIsPinnedChanged(bool value) => OnPropertyChanged(nameof(CanCloseTab));
     partial void OnIsLockedChanged(bool value) => OnPropertyChanged(nameof(CanCloseTab));
 
+    /// <summary>From this many items on, the quick filter waits for a pause in typing.</summary>
+    public const int DeferQuickFilterFromItems = 3000;
+    private DispatcherTimer? _quickFilterTimer;
+
     partial void OnQuickFilterTextChanged(string value)
     {
+        // Each pass re-lists the whole folder (about 0.15 s for 15,000 files), which made every keystroke lag in a big
+        // folder. There the filter runs once typing pauses; clearing it is a single action and runs at once.
+        if (_allItems.Count >= DeferQuickFilterFromItems && !string.IsNullOrEmpty(value) &&
+            Application.Current?.Dispatcher is { } dispatcher && dispatcher.CheckAccess())
+        {
+            _quickFilterTimer ??= new DispatcherTimer(TimeSpan.FromMilliseconds(150), DispatcherPriority.Input, (_, _) =>
+            {
+                _quickFilterTimer?.Stop();
+                if (!_disposed)
+                    ApplyFilterAndSort();
+            }, dispatcher);
+            _quickFilterTimer.Stop();
+            _quickFilterTimer.Start();
+            return;
+        }
+
         ApplyFilterAndSort();
     }
 
@@ -189,13 +210,18 @@ public partial class BrowserTabViewModel : ObservableObject, IDisposable
         ApplyCollectionGrouping();
     }
 
-    partial void OnViewModeChanged(BrowserViewMode value)
+    partial void OnViewModeChanged(BrowserViewMode oldValue, BrowserViewMode newValue)
     {
-        if (!IsSearchTab && !string.IsNullOrEmpty(CurrentPath))
+        // The folder is listed again only when the views need other icons (16 px vs 32 px). Details, List and Small
+        // icons share theirs, as do Large icons and Thumbnails; re-reading a 5,000-file folder on every switch built
+        // the new view twice.
+        if (!IsSearchTab && !string.IsNullOrEmpty(CurrentPath) && UsesLargeIcons(oldValue) != UsesLargeIcons(newValue))
             _ = RefreshAsync(preserveSelection: true);
         else
             _onItemsLoaded?.Invoke(this);
     }
+
+    public static bool UsesLargeIcons(BrowserViewMode mode) => mode is BrowserViewMode.LargeIcons or BrowserViewMode.Thumbnails;
 
     public void InitializeAsSearchTab(string queryLabel, string scopePath)
     {
@@ -264,7 +290,7 @@ public partial class BrowserTabViewModel : ObservableObject, IDisposable
 
         try
         {
-            bool useLargeIcons = ViewMode is BrowserViewMode.LargeIcons or BrowserViewMode.Thumbnails;
+            bool useLargeIcons = UsesLargeIcons(ViewMode);
             DirectoryLoadResult result = await _browserService.LoadDirectoryAsync(
                 normalized,
                 _settingsService.Current.ShowHiddenFiles,
@@ -654,6 +680,7 @@ public partial class BrowserTabViewModel : ObservableObject, IDisposable
     /// <param name="pathsToSelect">Items to select afterwards (others are deselected); the first becomes <see cref="SelectedItem"/>.</param>
     private void ApplyFilterAndSort(IReadOnlyList<string>? pathsToSelect = null)
     {
+        _quickFilterTimer?.Stop(); // this pass applies the current filter text too
         IEnumerable<FileEntryItem> query = _allItems;
 
         string filter = QuickFilterText.Trim();
@@ -1156,6 +1183,7 @@ public partial class BrowserTabViewModel : ObservableObject, IDisposable
             return;
 
         _disposed = true;
+        _quickFilterTimer?.Stop();
         DetachWatcher();
         CancellationHelper.CancelAndClear(ref _loadCts);
     }

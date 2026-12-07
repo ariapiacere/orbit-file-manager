@@ -1,5 +1,62 @@
 # Engineering Handoff — Orbit File Manager (For Claude)
 
+## 2026-12-07 — Performance pass: virtual tile views, faster thumbnails, drives off the UI thread
+
+Measured with the UI harness `perfscan` mode on the dev PC (worst UI stall in brackets):
+
+| Action | Before | After |
+|---|---|---|
+| Switch a 5,000-file folder to List | 9.0 s (5.5 s) | 0.05 s (0.03 s) |
+| ... to Small icons (5,000 selected) | 18.7 s (9.5 s) | 0.05 s (0.03 s) |
+| ... to Large icons | 19.9 s (10 s) | 0.09 s (0.03 s) |
+| Quick filter, 15,000 files | 347 ms per keystroke | 122 ms once typing pauses |
+| 400 new photos in Thumbnails | 6.4 s | 1.4 s |
+| Copy 2,000 small files | 7.1 s (0.8 s) | 5.0 s (0.03 s) |
+
+- **Tile views are virtual:** `Controls/VirtualizingWrapPanel` (a `VirtualizingPanel` + `IScrollInfo`) replaces
+  the `WrapPanel` of List, Small icons, Large icons and Thumbnails. Only on-screen tiles (plus one line before and
+  after) exist: 35 of 5,020 in Large icons.
+  - Every tile of a view has one slot size (`ItemWidth` × `ItemHeight`, margins included); a missing one is
+    measured from the first tile (the List view's height). Position = f(index).
+  - `Orientation` Horizontal fills rows and scrolls down; Vertical (List) fills columns, scrolls sideways, and the
+    wheel scrolls one column sideways (it did nothing before).
+  - `BringIndexIntoView` sets the offset and runs `UpdateLayout`, so ScrollIntoView, End/Home, arrows, Page Down
+    and type-to-select reach tiles that do not exist yet. The focused tile is never removed while off screen.
+  - The four ListViews set `ScrollViewer.CanContentScroll="True"` so the panel does the scrolling.
+  - `MarqueeSelector` takes tile bounds from `VirtualizingWrapPanel.ItemBounds(i)` in whole-layout coordinates
+    (panel + `ScrollOffset`), so the rubber band works across a scroll and over tiles that are not created.
+- **View switch no longer re-reads the folder** unless the icon size changes (`BrowserTabViewModel.UsesLargeIcons`:
+  Details / List / Small use 16 px, Large / Thumbnails 32 px). It used to reload and build the new view twice.
+- **Selection pushed into a list in one step:** `BrowserPaneControl.ReplaceListSelection` uses `SelectAll` or
+  `ListBox.SetSelectedItems` (protected, called by reflection) instead of 5,000 `SelectedItems.Add` calls (1.8 s).
+- **Thumbnails:** `ThumbnailService.PopulateThumbnailsForTabAsync` makes 4 at a time (`Parallel.ForEachAsync`;
+  the old loop awaited each one, so the 4-slot gate never had more than one) and hands them to the UI at
+  Background priority. `MainViewModel.TriggerThumbnailLoadForTab` cancels the load when its tab leaves Thumbnails.
+- **Quick filter:** from `DeferQuickFilterFromItems` (3,000) items it runs 150 ms after typing pauses; clearing
+  it and smaller folders still run at once (tests rely on that).
+- **Drives off the UI thread:** `RefreshDrivesAndTree` is now `RefreshDrivesAndTreeAsync` (startup, F5, the
+  hidden/system-files switches). It reads the drives in `Task.Run` and shares `_driveRefreshVersion` with
+  `RefreshDrivesInPlaceAsync`, so the newest refresh wins. F5 refreshes the open folders while the drives load.
+- **Unexpected-error box:** `App.UnexpectedErrorText` always names the exception type (unwrapping
+  TargetInvocation/Aggregate), says "(no further details)" for an empty message and shows the log folder. Only one
+  box at a time (`_showingErrorDialog`); repeats go to the log. Unobserved task exceptions and AppDomain crashes
+  are now logged too.
+- **Left as is:**
+  - Copying many small files is held back by `Flush(flushToDisk: true)` per file in `TransferSingleFile`: a
+    deliberate durability choice from 1.1.0, not changed.
+  - Quick filter / Back on 15,000 files still stalls ~120 ms (one Details Reset).
+  - The End/Home 2 px nudge and the rare one-frame flicker (see 2026-11-19) are unchanged.
+- **Tests:** `TileViewTests` (5): only on-screen tiles exist and `ItemBounds` matches real tiles, ScrollIntoView of
+  a tile that does not exist, List orientation + wheel, view switch without reload, error text. 177 tests pass.
+- **UI harness:**
+  - `tiles` mode (23 checks): tile count, scroll height, selecting item 4,000 from the view model, End / Home /
+    Down / Right / 12× Down past the edge / Page Down, wheel step, rubber band 3×2 then 3×5 after scrolling during
+    the drag, narrower window, Small / List / Thumbnails, List scrolls and the wheel moves a column.
+  - `perfscan` mode: the table above. Delete `%TEMP%\orbit-big\img400` first for a cold thumbnail number (the
+    images are reused and Windows caches their thumbnails).
+  - `viewswitch` 11, `drives` 11, `newfolder` 11, `renamejump` 27, `fitcolumns` 26, `favdock` 8, `clipboard` 9,
+    `settings` 8, `queuebar` 9 still pass. `copyrepro` needs a folder on S:\ that no longer exists.
+
 ## 2026-11-26 — Big folders open without freezing
 
 A folder of 1,000+ files froze the window while it loaded. On the dev PC, before → after:
@@ -29,9 +86,9 @@ not in reading the folder.
 - **Cause 3, grouping turned off virtualization:** Group by type disabled row virtualization (1,500 files 1.4 s,
   5,000 files 4 s). `DetailsListView` now has `VirtualizingPanel.IsVirtualizingWhenGrouping="True"`, so grouped
   loads also take about 0.1 s for 15,000 files.
-- **Still slow-ish:** List / Small icons / Large icons / Thumbnails use a plain `WrapPanel`, which creates every
-  tile. Large icons takes 0.5 s for 1,500 files, 1 s for 5,000 and 3 s for 15,000. Making those views virtual
-  needs a virtualizing wrap panel (not built in to WPF).
+- **Still slow-ish (fixed 2026-12-07, `VirtualizingWrapPanel`):** List / Small icons / Large icons / Thumbnails
+  used a plain `WrapPanel`, which creates every tile. Large icons took 0.5 s for 1,500 files, 1 s for 5,000 and
+  3 s for 15,000.
 - **Tests:** `BigFolderListTests` (6). 172 tests pass.
 - **UI harness:**
   - `bigfolder` mode times open, F5 and sort for 1,500 / 5,000 / 15,000 files. `BIG_VIEWS`, `BIG_SIZES` and
@@ -93,7 +150,7 @@ restart.
   - Tree roots of drives that are still there keep their node, so expanded folders stay expanded.
   - Gone or not-ready roots are removed and new ones inserted in drive order.
   - The status bar says "Drive connected: …" / "Drive removed: …".
-  - F5 still does the full rebuild (`RefreshDrivesAndTree`).
+  - F5 still does the full rebuild (`RefreshDrivesAndTreeAsync`, off the UI thread since 2026-12-07).
 - **Tests:** `DriveWatcherTests` (5). The UI harness `drives` mode simulates a disk with `subst Z: <folder>` (11
   checks): it appears in about 1.2 s, opens, C: stays the same expanded node, and it is removed in about 1.2 s.
   The harness always removes the subst drive.
@@ -323,8 +380,8 @@ folder was missing and called `Directory.Exists` on the UI thread, which stalls 
   the released 1.2.0 under the same name ("1 file(s) copied / 1 file(s) moved", no `.new` left, tabs kept).
 - Not tested: a real Windows restart or shutdown (`OnSessionEnding`), a mapped drive letter whose NAS is offline (the
   UNC case is covered), and a PC with AppLocker rules that block `%TEMP%` (the single-file host unpacks the WPF
-  DLLs there; `DOTNET_BUNDLE_EXTRACT_BASE_DIR` can move that). Left alone: the sidebar's drive list still asks
-  each drive `IsReady` on the UI thread at startup, so a dead mapped drive can still slow startup there.
+  DLLs there; `DOTNET_BUNDLE_EXTRACT_BASE_DIR` can move that). Left alone then (fixed 2026-12-07): the sidebar's drive
+  list asked each drive `IsReady` on the UI thread at startup.
 
 ## 2026-11-06 — Sorting, type-to-select, and mixed transfer replacement
 
