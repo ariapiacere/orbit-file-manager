@@ -2,6 +2,7 @@ using System.Collections.Specialized;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
+using System.Windows.Input;
 using System.Windows.Media;
 
 namespace OrbitFileManager.Controls;
@@ -19,6 +20,12 @@ namespace OrbitFileManager.Controls;
 /// <see cref="Orientation"/> works like WrapPanel's: Horizontal fills rows left to right and scrolls down;
 /// Vertical fills columns top to bottom and scrolls sideways (the List view), where the mouse wheel then also
 /// scrolls sideways.
+/// </para>
+/// <para>
+/// Home/End are handled here. The list's own handling scrolls up or down and then picks a tile that exists, which
+/// in the sideways List view was a tile next to the screen (item 1955 instead of 0), and even with the last tile
+/// created it stopped a few items short. Like the list: Home/End select the first/last item, Shift extends the
+/// selection from the anchor, Ctrl only moves the focus.
 /// </para>
 /// </remarks>
 public sealed class VirtualizingWrapPanel : VirtualizingPanel, IScrollInfo
@@ -64,6 +71,11 @@ public sealed class VirtualizingWrapPanel : VirtualizingPanel, IScrollInfo
 
     private bool IsHorizontal => Orientation == Orientation.Horizontal;
 
+    // The list this panel lays out; its PreviewMouseWheel / PreviewKeyDown are watched (see HookOwner).
+    private ItemsControl? _owner;
+    // How far the wheel turned in the event being handled, in notches (a touchpad sends small fractions).
+    private double _wheelNotches = 1;
+
     /// <summary>How far the tiles are scrolled; panel coordinates plus this are positions in the whole layout.</summary>
     public Vector ScrollOffset => new(_offset.X, _offset.Y);
 
@@ -95,6 +107,7 @@ public sealed class VirtualizingWrapPanel : VirtualizingPanel, IScrollInfo
     {
         ItemsControl? owner = ItemsControl.GetItemsOwner(this);
         int count = owner?.Items.Count ?? 0;
+        HookOwner(owner);
 
         // Touching InternalChildren first makes sure the generator is hooked up.
         UIElementCollection children = InternalChildren;
@@ -252,8 +265,11 @@ public sealed class VirtualizingWrapPanel : VirtualizingPanel, IScrollInfo
         {
             case NotifyCollectionChangedAction.Remove:
             case NotifyCollectionChangedAction.Replace:
-            case NotifyCollectionChangedAction.Move:
                 RemoveInternalChildRange(args.Position.Index, args.ItemUICount);
+                break;
+            case NotifyCollectionChangedAction.Move:
+                // The tile is still where the item was before the move.
+                RemoveInternalChildRange(args.OldPosition.Index, args.ItemUICount);
                 break;
             case NotifyCollectionChangedAction.Reset:
                 _measuredSlot = null; // the tiles are new; measure one again (font or template may have changed)
@@ -293,7 +309,135 @@ public sealed class VirtualizingWrapPanel : VirtualizingPanel, IScrollInfo
     private const double ArrowStep = 16;
 
     // A wheel notch moves about a row (at most 3 small rows, at least 120 px); in the List view it moves a column.
-    private double WheelStepDown => Math.Min(_slot.Height * 3, Math.Max(_slot.Height, 120));
+    // ScrollViewer calls MouseWheelUp/Down once per wheel event whatever its size, so the step is scaled by the
+    // event's own delta (a touchpad sends many small ones) and by Windows' "lines per notch" (3 by default).
+    private double WheelStepDown => Math.Min(_slot.Height * 3, Math.Max(_slot.Height, 120)) * TakeWheelScale();
+    private double WheelStepSideways => _slot.Width * TakeWheelScale();
+
+    private double TakeWheelScale()
+    {
+        double notches = _wheelNotches;
+        _wheelNotches = 1; // a direct call (scrollbar code, tests) moves one notch
+        int lines = SystemParameters.WheelScrollLines;
+        double perNotch = lines > 0 ? lines / 3.0 : 1; // -1 = "one screen at a time": keep one notch
+        return notches * perNotch;
+    }
+
+    private void HookOwner(ItemsControl? owner)
+    {
+        if (ReferenceEquals(owner, _owner))
+            return;
+
+        if (_owner is not null)
+        {
+            _owner.PreviewMouseWheel -= OnOwnerPreviewMouseWheel;
+            _owner.PreviewKeyDown -= OnOwnerPreviewKeyDown;
+        }
+
+        _owner = owner;
+        if (owner is not null)
+        {
+            owner.PreviewMouseWheel += OnOwnerPreviewMouseWheel;
+            owner.PreviewKeyDown += OnOwnerPreviewKeyDown;
+        }
+    }
+
+    private void OnOwnerPreviewMouseWheel(object sender, MouseWheelEventArgs e) =>
+        _wheelNotches = Math.Clamp(Math.Abs(e.Delta) / (double)Mouse.MouseWheelDeltaForOneLine, 0.05, 10);
+
+    private static readonly System.Reflection.PropertyInfo? AnchorItemProperty =
+        typeof(ListBox).GetProperty("AnchorItem", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+
+    private static readonly System.Reflection.MethodInfo? SetSelectedItemsMethod = typeof(ListBox).GetMethod(
+        "SetSelectedItems", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic,
+        [typeof(System.Collections.IEnumerable)]);
+
+    // ListBox.AnchorItem returns an internal ItemInfo wrapper (item + container + index), but its setter
+    // takes the plain item and wraps it itself; the setter throws unless the item's tile exists.
+    private static object? GetAnchorItem(ListBox list)
+    {
+        object? info = AnchorItemProperty?.GetValue(list);
+        if (info is null || info.GetType().DeclaringType != typeof(ItemsControl))
+            return info;
+
+        return info.GetType()
+            .GetProperty("Item", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public |
+                                 System.Reflection.BindingFlags.NonPublic)
+            ?.GetValue(info);
+    }
+
+    private static void SetAnchorItem(ListBox list, object item, int index)
+    {
+        if (AnchorItemProperty is not null && list.ItemContainerGenerator.ContainerFromIndex(index) is ListBoxItem)
+            AnchorItemProperty.SetValue(list, item);
+    }
+
+    private void OnOwnerPreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        ModifierKeys modifiers = Keyboard.Modifiers;
+        if (e.Key is not (Key.Home or Key.End) || (modifiers & ModifierKeys.Alt) != 0 ||
+            sender is not ListBox list || list.Items.Count == 0)
+        {
+            return;
+        }
+
+        // Only keys meant for the list itself (not a text box inside it).
+        if (e.OriginalSource is not (ListBoxItem or ListBox))
+            return;
+
+        e.Handled = true;
+        GoToEdge(list, e.Key == Key.Home ? 0 : list.Items.Count - 1, modifiers);
+    }
+
+    /// <summary>Home/End: show item <paramref name="index"/>, focus it and select like the list would.</summary>
+    public void GoToEdge(ListBox list, int index, ModifierKeys modifiers)
+    {
+        BringIndexIntoView(index);
+        object item = list.Items[index];
+        bool shift = (modifiers & ModifierKeys.Shift) != 0;
+        bool ctrl = (modifiers & ModifierKeys.Control) != 0;
+
+        if (shift && list.SelectionMode != SelectionMode.Single)
+        {
+            // Extend from the anchor (the item the selection started from) to this end.
+            object? anchor = GetAnchorItem(list);
+            int from = anchor is null ? -1 : list.Items.IndexOf(anchor);
+            if (from < 0 && list.SelectedItem is { } selected)
+                from = list.Items.IndexOf(selected);
+            if (from < 0)
+            {
+                from = index;
+                SetAnchorItem(list, item, index);
+            }
+
+            var range = new List<object>(Math.Abs(from - index) + 1);
+            for (int i = Math.Min(from, index); i <= Math.Max(from, index); i++)
+                range.Add(list.Items[i]);
+
+            if (SetSelectedItemsMethod is not null)
+            {
+                SetSelectedItemsMethod.Invoke(list, [range]);
+            }
+            else
+            {
+                list.SelectedItems.Clear();
+                foreach (object o in range)
+                    list.SelectedItems.Add(o);
+            }
+        }
+        else if (!ctrl)
+        {
+            list.SelectedItem = item; // just this one
+            if (list.SelectedItems.Count > 1)
+            {
+                list.SelectedItems.Clear();
+                list.SelectedItems.Add(item);
+            }
+            SetAnchorItem(list, item, index);
+        }
+
+        (list.ItemContainerGenerator.ContainerFromIndex(index) as UIElement)?.Focus();
+    }
 
     public void LineUp() => SetVerticalOffset(_offset.Y - ArrowStep);
     public void LineDown() => SetVerticalOffset(_offset.Y + ArrowStep);
@@ -309,7 +453,7 @@ public sealed class VirtualizingWrapPanel : VirtualizingPanel, IScrollInfo
         if (IsHorizontal)
             SetVerticalOffset(_offset.Y - WheelStepDown);
         else
-            SetHorizontalOffset(_offset.X - _slot.Width);
+            SetHorizontalOffset(_offset.X - WheelStepSideways);
     }
 
     public void MouseWheelDown()
@@ -317,11 +461,11 @@ public sealed class VirtualizingWrapPanel : VirtualizingPanel, IScrollInfo
         if (IsHorizontal)
             SetVerticalOffset(_offset.Y + WheelStepDown);
         else
-            SetHorizontalOffset(_offset.X + _slot.Width);
+            SetHorizontalOffset(_offset.X + WheelStepSideways);
     }
 
-    public void MouseWheelLeft() => SetHorizontalOffset(_offset.X - _slot.Width);
-    public void MouseWheelRight() => SetHorizontalOffset(_offset.X + _slot.Width);
+    public void MouseWheelLeft() => SetHorizontalOffset(_offset.X - WheelStepSideways);
+    public void MouseWheelRight() => SetHorizontalOffset(_offset.X + WheelStepSideways);
 
     public void SetHorizontalOffset(double offset)
     {

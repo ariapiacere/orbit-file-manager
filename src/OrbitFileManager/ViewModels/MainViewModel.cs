@@ -459,6 +459,11 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 UpdateDriveSpaceSummary(tab.CurrentPath);
                 SyncRecentFoldersFromSettings();
                 break;
+
+            case nameof(BrowserTabViewModel.ViewMode) when tab.ViewMode != BrowserViewMode.Thumbnails:
+                // Stop making thumbnails now, not after the folder is read again for the new view.
+                TriggerThumbnailLoadForTab(tab);
+                break;
         }
     }
 
@@ -564,11 +569,15 @@ public partial class MainViewModel : ObservableObject, IDisposable
         if (_disposed)
             return;
 
-        int version = ++_driveRefreshVersion;
+        // A newer rebuild replaces this one; an in-place refresh in flight is dropped (this rebuild reads the drives
+        // after it started, so it sees what that refresh saw).
+        int version = ++_driveRebuildVersion;
+        ++_driveRefreshVersion;
+        _driveRebuildRunning = true;
         bool includeHidden = _settingsService.Current.ShowHiddenFiles;
         bool includeSystem = _settingsService.Current.ShowSystemFiles;
 
-        List<(DriveEntryItem Drive, bool HasChildren)> fresh;
+        List<(DriveEntryItem Drive, bool HasChildren)>? fresh = null;
         try
         {
             fresh = await Task.Run(() =>
@@ -579,12 +588,25 @@ public partial class MainViewModel : ObservableObject, IDisposable
         catch (Exception ex)
         {
             _logger.Warn("Drives", "Could not read the drives.", ex);
-            return;
         }
 
-        if (_disposed || version != _driveRefreshVersion)
-            return; // a newer refresh is on its way
+        if (_disposed || version != _driveRebuildVersion)
+            return; // a newer rebuild is on its way
 
+        _driveRebuildRunning = false;
+        if (fresh is not null)
+            ApplyRebuiltDrives(fresh);
+
+        // A drive came or went while this rebuild was reading: merge that in now, keeping the new tree.
+        if (_drivesChangedDuringRebuild)
+        {
+            _drivesChangedDuringRebuild = false;
+            await RefreshDrivesInPlaceAsync();
+        }
+    }
+
+    private void ApplyRebuiltDrives(List<(DriveEntryItem Drive, bool HasChildren)> fresh)
+    {
         Drives.Clear();
         FolderTreeRoots.Clear();
 
@@ -613,6 +635,9 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
     private DriveWatcher? _driveWatcher;
     private int _driveRefreshVersion;
+    private int _driveRebuildVersion;
+    private bool _driveRebuildRunning;
+    private bool _drivesChangedDuringRebuild;
 
     private void StartDriveWatcher()
     {
@@ -635,6 +660,14 @@ public partial class MainViewModel : ObservableObject, IDisposable
     {
         if (_disposed)
             return;
+
+        // A full rebuild (startup, F5, hidden files) is still reading: let it finish and merge this in afterwards.
+        // Overtaking it used to drop the rebuild, and at startup reported every drive as "connected".
+        if (_driveRebuildRunning)
+        {
+            _drivesChangedDuringRebuild = true;
+            return;
+        }
 
         int version = ++_driveRefreshVersion;
         bool includeHidden = _settingsService.Current.ShowHiddenFiles;

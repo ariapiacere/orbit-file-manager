@@ -300,13 +300,19 @@ public partial class BrowserPaneControl : UserControl
             return;
         }
 
+        // The List view scrolls sideways through the folder, so for it "left" is the start of the folder: it is only
+        // reset together with the vertical position. Resetting it anyway undid scrolling to the folder selected
+        // after Up / Back, which could leave it off screen.
+        bool ResetsLeft(ListView lv) => resetVertical || !ReferenceEquals(lv, CompactListView);
+
         void Apply()
         {
             foreach (ListView lv in EnumerateFileListViews())
             {
                 if (FindDescendant<ScrollViewer>(lv) is { } sv)
                 {
-                    sv.ScrollToLeftEnd();
+                    if (ResetsLeft(lv))
+                        sv.ScrollToLeftEnd();
                     if (resetVertical)
                         sv.ScrollToTop();
                 }
@@ -319,7 +325,7 @@ public partial class BrowserPaneControl : UserControl
         {
             foreach (ListView lv in EnumerateFileListViews())
             {
-                if (FindDescendant<ScrollViewer>(lv) is { } sv)
+                if (ResetsLeft(lv) && FindDescendant<ScrollViewer>(lv) is { } sv)
                     sv.ScrollToLeftEnd();
             }
         }, System.Windows.Threading.DispatcherPriority.ContextIdle);

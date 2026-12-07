@@ -1,5 +1,37 @@
 # Engineering Handoff — Orbit File Manager (For Claude)
 
+## 2026-12-08 — 1.2.11 hotfix: review findings on the 1.2.10 tile views
+
+A review of 1.2.10 found five problems in the new code and one older one. All are fixed:
+
+1. **List view Home/End landed on the wrong item.** In a sideways (column-first) panel, ListBox's own Home/End
+   logic picks a tile in the current column. `VirtualizingWrapPanel` now handles Home/End itself
+   (`OnOwnerPreviewKeyDown` → `GoToEdge`) in every tile view: plain = select that item only, Shift = extend from
+   the anchor, Ctrl = move the focus only. Selection uses ListBox's protected `SetSelectedItems` (via reflection).
+   Pitfall: `ListBox.AnchorItem` *returns* an internal `ItemsControl.ItemInfo` wrapper but its *setter* takes the
+   plain item and throws unless that item's tile exists — see `GetAnchorItem` / `SetAnchorItem`.
+2. **The drive watcher could drop an F5 / startup / hidden-files rebuild.** `RefreshDrivesAndTreeAsync` and
+   `RefreshDrivesInPlaceAsync` shared one version counter, so an in-place refresh overtook the rebuild. Now a
+   rebuild has its own counter; an in-place refresh that arrives while a rebuild is reading sets
+   `_drivesChangedDuringRebuild` and runs after the rebuild finishes.
+3. **Thumbnails kept loading after leaving Thumbnails view** (until the folder was read again). `MainViewModel`
+   now cancels on the `ViewMode` change itself (`OnActiveTabPropertyChanged`).
+4. **The wheel step ignored the wheel delta** (a touchpad's small deltas each scrolled a whole row/column). The
+   panel reads `|Delta| / 120` from the list's `PreviewMouseWheel` and scales the next step by it and by the
+   Windows "lines per notch" setting (relative to the default 3; "one screen" counts as 3).
+5. **`OnItemsChanged` Move removed the wrong tile** — it used `Position` (the new place) instead of
+   `OldPosition`. `TileViewTests.MovingItemsKeepsEveryTileInItsPlace` fails on the old line.
+6. **(Older) List view Up / Back could leave the selected folder off screen.** `ResetScrollToLeftAndTop` reset the
+   horizontal offset after the list had scrolled to the folder; in List view the horizontal axis is the folder's
+   scroll position, so it is now reset only together with the vertical one.
+
+Tests: `TileViewTests` +3 (`TheWheelStepFollowsTheWheelDelta`, `HomeAndEndSelectLikeTheListWould`,
+`MovingItemsKeepsEveryTileInItsPlace`); 180 unit tests pass. UI harness: new `listkeys` mode (11 checks: Home/End,
+Shift+Home over 5,020 items, Ctrl+End, wheel quarter/full notch, Up keeps `sub_0900` in view, thumbnails stop,
+drive rebuild survives a watcher refresh) plus `tiles`, `viewswitch`, `drives`, `newfolder`, `renamejump`,
+`fitcolumns` — all pass. Harness `PressKey` now skips KeyDown when PreviewKeyDown was handled (as real input does);
+the old behaviour had hidden bug 1.
+
 ## 2026-12-07 — Performance pass: virtual tile views, faster thumbnails, drives off the UI thread
 
 Measured with the UI harness `perfscan` mode on the dev PC (worst UI stall in brackets):

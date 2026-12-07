@@ -3,10 +3,12 @@ using OrbitFileManager.Models;
 using OrbitFileManager.Services.FileSystem;
 using OrbitFileManager.Services.Settings;
 using OrbitFileManager.ViewModels;
+using System.Collections.ObjectModel;
 using System.IO;
 using System.Reflection;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Media;
 using Xunit;
 
@@ -80,7 +82,96 @@ public sealed class TileViewTests : IDisposable
 
             panel.MouseWheelDown();
             list.UpdateLayout();
-            Assert.Equal(220, panel.HorizontalOffset, 1);
+            Assert.Equal(220 * WheelLinesScale, panel.HorizontalOffset, 1);
+            AssertBoundsMatchTiles(list, panel);
+        });
+    }
+
+    [Fact]
+    public void TheWheelStepFollowsTheWheelDelta()
+    {
+        RunSta(() =>
+        {
+            var items = Enumerable.Range(0, 5000).Select(i => $"item {i}").ToList();
+            var (list, panel) = MakeTileList(items, Orientation.Vertical, itemWidth: 220, itemHeight: double.NaN, new Size(700, 300), tileHeight: 30);
+            var tile = (UIElement)list.ItemContainerGenerator.ContainerFromIndex(0);
+
+            // A touchpad sends small deltas: a quarter notch moves a quarter column, not a whole one.
+            Wheel(tile, -30);
+            Assert.Equal(55 * WheelLinesScale, panel.HorizontalOffset, 1);
+
+            // A normal notch after it moves one whole column again.
+            Wheel(tile, -120);
+            Assert.Equal(275 * WheelLinesScale, panel.HorizontalOffset, 1);
+            AssertBoundsMatchTiles(list, panel);
+        });
+
+        // The way the list's ScrollViewer sees a wheel turn: the preview event tunnels down, then it scrolls once.
+        static void Wheel(UIElement target, int delta)
+        {
+            var preview = new MouseWheelEventArgs(Mouse.PrimaryDevice, 0, delta) { RoutedEvent = UIElement.PreviewMouseWheelEvent };
+            target.RaiseEvent(preview);
+            var wheel = new MouseWheelEventArgs(Mouse.PrimaryDevice, 0, delta) { RoutedEvent = UIElement.MouseWheelEvent };
+            target.RaiseEvent(wheel);
+            Assert.True(wheel.Handled);
+            ((FrameworkElement)target).UpdateLayout();
+        }
+    }
+
+    [Fact]
+    public void HomeAndEndSelectLikeTheListWould()
+    {
+        RunSta(() =>
+        {
+            var items = Enumerable.Range(0, 5000).Select(i => $"item {i}").ToList();
+            var (list, panel) = MakeTileList(items, Orientation.Vertical, itemWidth: 220, itemHeight: double.NaN, new Size(700, 300), tileHeight: 30);
+
+            panel.GoToEdge(list, 4999, ModifierKeys.None);          // End
+            Assert.Equal(4999, list.SelectedIndex);
+            Assert.Single(list.SelectedItems);
+            Assert.NotNull(list.ItemContainerGenerator.ContainerFromIndex(4999));
+
+            panel.GoToEdge(list, 0, ModifierKeys.Control);          // Ctrl+Home: focus only
+            Assert.Single(list.SelectedItems);
+
+            panel.GoToEdge(list, 0, ModifierKeys.Shift);            // Shift+Home: from End's item back to the start
+            Assert.Equal(5000, list.SelectedItems.Count);
+
+            list.SelectedItem = items[10];
+            panel.GoToEdge(list, 10, ModifierKeys.None);            // anchor on item 10
+            panel.GoToEdge(list, 4999, ModifierKeys.Shift);         // Shift+End
+            Assert.Equal(4990, list.SelectedItems.Count);
+            Assert.Contains(items[10], list.SelectedItems.Cast<string>());
+            Assert.DoesNotContain(items[9], list.SelectedItems.Cast<string>());
+        });
+    }
+
+    [Fact]
+    public void MovingItemsKeepsEveryTileInItsPlace()
+    {
+        RunSta(() =>
+        {
+            var items = new ObservableCollection<string>(Enumerable.Range(0, 400).Select(i => $"item {i}"));
+            var (list, panel) = MakeTileList(items, Orientation.Horizontal, itemWidth: 100, itemHeight: 50, new Size(520, 300));
+
+            // Scroll so the tiles on screen do not start at item 0 (row 20 = item 100).
+            panel.SetVerticalOffset(1000);
+            list.UpdateLayout();
+            Assert.NotNull(list.ItemContainerGenerator.ContainerFromIndex(105));
+
+            items.Move(105, 112);   // inside the tiles on screen
+            list.UpdateLayout();
+            AssertTilesShowTheirItems(list);
+            AssertBoundsMatchTiles(list, panel);
+
+            items.Move(103, 350);   // from the screen to far below
+            list.UpdateLayout();
+            AssertTilesShowTheirItems(list);
+            AssertBoundsMatchTiles(list, panel);
+
+            items.Move(5, 108);     // from far above onto the screen
+            list.UpdateLayout();
+            AssertTilesShowTheirItems(list);
             AssertBoundsMatchTiles(list, panel);
         });
     }
@@ -132,6 +223,27 @@ public sealed class TileViewTests : IDisposable
     }
 
     // ─── Helpers ───────────────────────────────────────────────────────────────
+
+    /// <summary>The panel scrolls the Windows "lines per notch" setting relative to the default of 3.</summary>
+    private static double WheelLinesScale => SystemParameters.WheelScrollLines > 0 ? SystemParameters.WheelScrollLines / 3.0 : 1;
+
+    /// <summary>Every tile that exists shows the item at its index, and there is one tile per index.</summary>
+    private static void AssertTilesShowTheirItems(ListView list)
+    {
+        int tiles = 0;
+        for (int i = 0; i < list.Items.Count; i++)
+        {
+            if (list.ItemContainerGenerator.ContainerFromIndex(i) is not ListViewItem tile)
+                continue;
+
+            Assert.Equal(list.Items[i], list.ItemContainerGenerator.ItemFromContainer(tile));
+            Assert.Same(list.Items[i], tile.Content);
+            tiles++;
+        }
+
+        Assert.True(tiles > 0);
+        Assert.Equal(tiles, CountTiles(list));
+    }
 
     private static (ListView List, VirtualizingWrapPanel Panel) MakeTileList(
         IReadOnlyList<string> items, Orientation orientation, double itemWidth, double itemHeight, Size size, double tileHeight = double.NaN)
