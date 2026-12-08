@@ -108,10 +108,13 @@ public sealed class SettingsService
         settings.LastOpenTabs ??= [];
         settings.RecentFolders ??= [];
 
-        if (string.IsNullOrWhiteSpace(settings.DefaultStartPath) || !Directory.Exists(settings.DefaultStartPath))
+        // Only a missing value is replaced. This runs on every save (view switch, panel toggle...) on the UI thread,
+        // so it must not touch the disk: checking an offline network start folder froze the window, and then the
+        // folder was replaced for good. An unreachable start folder now opens as an unavailable tab instead.
+        if (string.IsNullOrWhiteSpace(settings.DefaultStartPath))
         {
             string fallback = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-            settings.DefaultStartPath = Directory.Exists(fallback)
+            settings.DefaultStartPath = !string.IsNullOrWhiteSpace(fallback)
                 ? fallback
                 : (Path.GetPathRoot(Environment.SystemDirectory) ?? @"C:\");
         }

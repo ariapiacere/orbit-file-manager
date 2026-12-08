@@ -37,9 +37,11 @@ public sealed class WpfUserDialogService : IUserDialogService
         string title,
         string message,
         string confirmButtonLabel,
-        bool isDanger = false)
+        bool isDanger = false,
+        string? cancelButtonLabel = null)
     {
-        var dialog = new ConfirmActionDialog(title, message, confirmButtonLabel, isDanger, _themeService.CurrentTheme == AppThemeMode.Dark)
+        var dialog = new ConfirmActionDialog(title, message, confirmButtonLabel, isDanger, _themeService.CurrentTheme == AppThemeMode.Dark,
+            cancelLabel: cancelButtonLabel)
         {
             Owner = GetActiveOwnerWindow()
         };

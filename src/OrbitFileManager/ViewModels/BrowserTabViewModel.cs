@@ -828,12 +828,23 @@ public partial class BrowserTabViewModel : ObservableObject, IDisposable
     /// </summary>
     private void EnsureWatcher(string directoryPath)
     {
-        if (_watcher is not null && _watcherPath is not null && PathValidator.PathsEqual(_watcherPath, directoryPath))
-            return;
+        bool samePath = _watcherPath is not null && PathValidator.PathsEqual(_watcherPath, directoryPath);
+        bool network = IsNetworkPath(directoryPath);
+        if (samePath && (_watcher is not null || (network && _watchCts is not null)))
+            return; // already watching (a network folder may still be setting up its watcher, and is polled anyway)
 
         DetachWatcher();
         _watcherPath = directoryPath;
         _watchCts = new CancellationTokenSource();
+
+        if (network)
+        {
+            // Creating the watcher opens the share again. If it stopped answering since the listing, that would hang
+            // the UI thread, so it is created on a worker thread; the folder is polled meanwhile and afterwards.
+            _ = StartNetworkWatcherAsync(directoryPath, _watchCts.Token);
+            return;
+        }
+
         _watcher = TryCreateWatcher(directoryPath);
 
         // Watcher-driven reloads run on the UI dispatcher; without one (unit tests) there is nothing to check for.
@@ -843,6 +854,27 @@ public partial class BrowserTabViewModel : ObservableObject, IDisposable
         // The first check runs at once and catches changes made between listing the folder and the watcher starting.
         bool keepChecking = _watcher is null || IsNetworkPath(directoryPath);
         _ = CheckFolderStampAsync(directoryPath, keepChecking, _watchCts.Token);
+    }
+
+    /// <summary>
+    /// Stops watching the folder, so it can be renamed or moved (Windows refuses while a watcher has it open).
+    /// The next load or refresh watches again.
+    /// </summary>
+    public void ReleaseWatcher() => DetachWatcher();
+
+    private async Task StartNetworkWatcherAsync(string directoryPath, CancellationToken token)
+    {
+        if (Application.Current is not null)
+            _ = CheckFolderStampAsync(directoryPath, keepChecking: true, token);
+
+        FileSystemWatcher? watcher = await Task.Run(() => TryCreateWatcher(directoryPath));
+        if (token.IsCancellationRequested || _disposed)
+        {
+            DisposeWatcher(watcher);
+            return;
+        }
+
+        _watcher = watcher;
     }
 
     private FileSystemWatcher? TryCreateWatcher(string directoryPath)

@@ -20,7 +20,8 @@ public interface IUserDialogService
         string title,
         string message,
         string confirmButtonLabel,
-        bool isDanger = false);
+        bool isDanger = false,
+        string? cancelButtonLabel = null);
 
     Task<ConflictDecision> ResolveConflictAsync(FileConflictContext context);
 

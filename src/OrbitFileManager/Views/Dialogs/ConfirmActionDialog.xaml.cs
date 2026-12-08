@@ -11,7 +11,8 @@ public partial class ConfirmActionDialog : Window
         string confirmLabel,
         bool isDanger,
         bool useDarkTitleBar,
-        bool hideCancel = false)
+        bool hideCancel = false,
+        string? cancelLabel = null)
     {
         InitializeComponent();
         Title = title;
@@ -24,6 +25,8 @@ public partial class ConfirmActionDialog : Window
 
         if (hideCancel)
             CancelBtn.Visibility = Visibility.Collapsed;
+        else if (cancelLabel is not null)
+            CancelBtn.Content = cancelLabel;
 
         SourceInitialized += (_, _) => ThemeService.ApplyWindowTitleBarTheme(this, useDarkTitleBar);
     }

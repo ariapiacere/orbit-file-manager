@@ -67,10 +67,12 @@ public partial class BrowserPaneViewModel : ObservableObject, IDisposable
     {
         Activate();
         // An unavailable tab (offline share) is skipped without touching the disk: checking it can stall for many seconds.
+        // A folder asked for by name opens as is (an offline one shows as unavailable in its tab). Otherwise the
+        // open folder, if it still answers (checked off the UI thread), else the start folder.
         string? activePath = ActiveTab is { IsUnavailable: false, CurrentPath: { Length: > 0 } current } ? current : null;
-        string targetPath = !string.IsNullOrWhiteSpace(path) && System.IO.Directory.Exists(path)
+        string targetPath = !string.IsNullOrWhiteSpace(path)
             ? path
-            : (activePath is not null && System.IO.Directory.Exists(activePath)
+            : (activePath is not null && await Utilities.PathProbe.DirectoryExistsAsync(activePath)
                 ? activePath
                 : _settingsService.Current.DefaultStartPath);
 

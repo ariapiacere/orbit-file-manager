@@ -274,6 +274,20 @@ public partial class MainViewModel : ObservableObject, IDisposable
             if (Application.Current?.Dispatcher is { } disp)
                 await disp.InvokeAsync(async () => await RefreshAffectedTabsAsync(job.DestinationDirectory, created));
         };
+        // A folder being moved by renaming: let go of the watchers in it, then follow it to its new place.
+        _operationQueue.ReleaseHandlesUnder = folder =>
+        {
+            foreach (var tab in TabsInside(folder))
+                tab.ReleaseWatcher();
+        };
+        _operationQueue.FolderRenamed = (oldPath, newPath) =>
+        {
+            foreach (var tab in TabsInside(oldPath))
+            {
+                string relative = Path.GetRelativePath(oldPath, tab.CurrentPath);
+                _ = tab.NavigateAsync(relative == "." ? newPath : Path.Combine(newPath, relative), recordHistory: false);
+            }
+        };
         QueuedTransferHandler = (sources, dest, move) =>
         {
             var job = _operationQueue.EnqueueTransfer(sources, dest, move);
@@ -504,9 +518,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         if (newParent is not null && PathValidator.PathsEqual(newParent, previousPath))
         {
             string childName = Path.GetFileName(newPath);
-            string possibleChild = Path.Combine(otherTab.CurrentPath, childName);
-            if (Directory.Exists(possibleChild))
-                candidateMirrorPath = possibleChild;
+            candidateMirrorPath = Path.Combine(otherTab.CurrentPath, childName);
         }
         // Case 2: Navigated Up one level -> navigate other pane Up one level
         else
@@ -518,7 +530,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
             }
         }
 
-        if (!string.IsNullOrEmpty(candidateMirrorPath) && Directory.Exists(candidateMirrorPath))
+        if (!string.IsNullOrEmpty(candidateMirrorPath))
         {
             _isSyncingNavigation = true;
             _ = MirrorNavigateAsync(otherTab, candidateMirrorPath);
@@ -529,7 +541,9 @@ public partial class MainViewModel : ObservableObject, IDisposable
     {
         try
         {
-            await otherTab.NavigateAsync(mirrorPath);
+            // Only follow when the other side has that folder (checked off the UI thread).
+            if (await PathProbe.DirectoryExistsAsync(mirrorPath))
+                await otherTab.NavigateAsync(mirrorPath);
         }
         finally
         {
@@ -952,7 +966,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
             return;
 
         string? destDir = InactivePane.ActiveTab?.CurrentPath;
-        if (string.IsNullOrWhiteSpace(destDir) || !Directory.Exists(destDir))
+        // No disk check here (the queue checks the destination off the UI thread); an offline tab is known already.
+        if (string.IsNullOrWhiteSpace(destDir) || InactivePane.ActiveTab is { IsUnavailable: true })
         {
             StatusMessage = "Destination pane does not have a valid open folder.";
             return;
@@ -1025,6 +1040,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     [RelayCommand]
     public async Task RefreshAsync()
     {
+        PathProbe.Reset(); // F5 asks offline servers again
         Task drives = RefreshDrivesAndTreeAsync(); // an offline mapped drive must not hold up the open folders
         foreach (var tab in GetAllOpenTabs())
             await tab.RefreshAsync(preserveSelection: true);
@@ -1041,7 +1057,10 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
         string normalized = PathValidator.NormalizePath(path);
 
-        if (File.Exists(normalized))
+        // A file opens in its program. Checked off the UI thread with a time limit: on an offline share the
+        // check alone used to freeze the window for ~20 s. If the share does not answer, the folder load below
+        // reports it in the tab.
+        if (await PathProbe.GetKindAsync(normalized) == PathKind.File)
         {
             var (ok, err) = _shellService.OpenWithDefaultApplication(normalized);
             if (!ok && err is not null)
@@ -1082,13 +1101,15 @@ public partial class MainViewModel : ObservableObject, IDisposable
     public async Task OpenAdvancedSearchAsync()
     {
         var defaults = new List<string>();
-        if (!string.IsNullOrWhiteSpace(ActiveTab?.CurrentPath) && Directory.Exists(ActiveTab.CurrentPath))
-            defaults.Add(ActiveTab.CurrentPath);
-        if (IsDualPane && !string.IsNullOrWhiteSpace(InactivePane.ActiveTab?.CurrentPath) &&
-            Directory.Exists(InactivePane.ActiveTab.CurrentPath) &&
-            !defaults.Any(d => PathValidator.PathsEqual(d, InactivePane.ActiveTab.CurrentPath)))
+        string? activePath = ActiveTab?.CurrentPath;
+        string? otherPath = IsDualPane ? InactivePane.ActiveTab?.CurrentPath : null;
+        if (await PathProbe.DirectoryExistsAsync(activePath))
+            defaults.Add(activePath!);
+        if (!string.IsNullOrWhiteSpace(otherPath) &&
+            !defaults.Any(d => PathValidator.PathsEqual(d, otherPath)) &&
+            await PathProbe.DirectoryExistsAsync(otherPath))
         {
-            defaults.Add(InactivePane.ActiveTab.CurrentPath);
+            defaults.Add(otherPath);
         }
 
         if (defaults.Count == 0)
@@ -1200,7 +1221,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
     [RelayCommand]
     public void AddCurrentFolderToFavorites()
     {
-        if (ActiveTab is not null && !ActiveTab.IsSearchTab && !string.IsNullOrWhiteSpace(ActiveTab.CurrentPath))
+        // The open folder was just listed, so it exists; an unavailable (offline) tab is not added.
+        if (ActiveTab is { IsSearchTab: false, IsUnavailable: false } && !string.IsNullOrWhiteSpace(ActiveTab.CurrentPath))
             AddPathToFavorites(ActiveTab.CurrentPath);
     }
 
@@ -1213,12 +1235,14 @@ public partial class MainViewModel : ObservableObject, IDisposable
             AddCurrentFolderToFavorites();
     }
 
-    public void DropPathsIntoFavorites(IEnumerable<string> paths)
+    public async Task DropPathsIntoFavoritesAsync(IEnumerable<string> paths)
     {
         int added = 0;
-        foreach (string p in paths)
+        foreach (string p in paths.ToList())
         {
-            if (Directory.Exists(p) && !FavoriteItems.Any(f => PathValidator.PathsEqual(f.Path, p)))
+            // Only folders: checked off the UI thread (a dropped item from an offline share must not freeze it).
+            if (!FavoriteItems.Any(f => PathValidator.PathsEqual(f.Path, p)) && await PathProbe.DirectoryExistsAsync(p) &&
+                !FavoriteItems.Any(f => PathValidator.PathsEqual(f.Path, p)))
             {
                 string label = Path.GetFileName(p.TrimEnd(Path.DirectorySeparatorChar));
                 if (string.IsNullOrWhiteSpace(label)) label = p;
@@ -1232,13 +1256,15 @@ public partial class MainViewModel : ObservableObject, IDisposable
             _favoritesService.SaveFavorites(FavoriteItems);
             StatusMessage = $"Added {added} folder(s) to Favorites.";
         }
+        else
+        {
+            StatusMessage = "Nothing added: Favorites take folders that are not in the list yet.";
+        }
     }
 
+    /// <summary>Adds a folder the caller knows exists (listed just now); no disk check on the UI thread.</summary>
     private void AddPathToFavorites(string folderPath)
     {
-        if (!Directory.Exists(folderPath))
-            return;
-
         if (FavoriteItems.Any(f => PathValidator.PathsEqual(f.Path, folderPath)))
         {
             StatusMessage = "Folder is already in Favorites.";
@@ -1398,7 +1424,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
             return;
 
         string? parent = Path.GetDirectoryName(item.FullPath);
-        if (!string.IsNullOrEmpty(parent) && Directory.Exists(parent))
+        if (await PathProbe.DirectoryExistsAsync(parent))
         {
             if (ActiveTab.IsSearchTab)
             {
@@ -1769,6 +1795,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         var cts = CancellationHelper.Replace(ref _operationCts);
 
         IsOperationBusy = true;
+        _deleteRunning = true;
         var progress = new Progress<string>(msg => StatusMessage = msg);
 
         try
@@ -1803,8 +1830,55 @@ public partial class MainViewModel : ObservableObject, IDisposable
         {
             CancellationHelper.Release(ref _operationCts, cts);
             IsOperationBusy = false;
+            _deleteRunning = false;
         }
     }
+
+    private bool _deleteRunning;
+    private bool _stopRunningWorkConfirmed;
+
+    /// <summary>What closing Orbit now would stop, e.g. "2 copy or move jobs are", or null when nothing is running.</summary>
+    public string? DescribeRunningWork()
+    {
+        int jobs = _operationQueue.ActiveJobCount;
+        var parts = new List<string>(2);
+        if (jobs > 0)
+            parts.Add(jobs == 1 ? "a copy or move" : $"{jobs:N0} copy or move jobs");
+        if (_deleteRunning)
+            parts.Add("a delete");
+        return parts.Count == 0 ? null : string.Join(" and ", parts);
+    }
+
+    /// <summary>
+    /// Asks before closing (or updating) cancels running copies, moves or a delete. True means go ahead; asked
+    /// once, so the window closing for an update does not ask again.
+    /// </summary>
+    public bool ConfirmStopRunningWork(bool forUpdate)
+    {
+        if (_stopRunningWorkConfirmed)
+            return true;
+
+        string? work = DescribeRunningWork();
+        if (work is null)
+            return true;
+
+        string verb = forUpdate ? "Updating" : "Closing";
+        bool confirmed = _dialogService.ConfirmAction(
+            forUpdate ? "Update Orbit" : "Close Orbit",
+            $"Orbit is still running {work}.\n\n{verb} now cancels it: what is already done stays, the file being " +
+            "copied right now is removed, and the rest is left where it was.\n\nKeep Orbit open to let it finish.",
+            forUpdate ? "Cancel and Update" : "Cancel and Close",
+            isDanger: true,
+            cancelButtonLabel: "Keep Orbit Open");
+        _stopRunningWorkConfirmed = confirmed;
+        return confirmed;
+    }
+
+    /// <summary>True while copies or moves are queued or running.</summary>
+    public bool HasActiveTransfers => _operationQueue.ActiveJobCount > 0;
+
+    /// <summary>Cancels every copy and move and waits briefly for the current one to remove its half-written file.</summary>
+    public Task StopTransfersAsync() => _operationQueue.CancelAllAsync(TimeSpan.FromSeconds(3));
 
     [RelayCommand]
     public void CancelActiveOperation()
@@ -1987,15 +2061,17 @@ public partial class MainViewModel : ObservableObject, IDisposable
     // ─── Productivity Modules (Checksums, Duplicate Finder, Folder Size) ───────
 
     [RelayCommand]
-    public void OpenChecksumTool()
+    public async Task OpenChecksumToolAsync()
     {
         if (ActiveTab is null)
             return;
 
-        var selectedFiles = ActiveTab.SelectedItems
-            .Where(i => !i.IsDirectory && File.Exists(i.FullPath))
-            .Select(i => i.FullPath)
-            .ToList();
+        var selectedFiles = new List<string>();
+        foreach (string path in ActiveTab.SelectedItems.Where(i => !i.IsDirectory).Select(i => i.FullPath).ToList())
+        {
+            if (await PathProbe.GetKindAsync(path) == PathKind.File) // off the UI thread; an offline share answers once
+                selectedFiles.Add(path);
+        }
 
         if (selectedFiles.Count == 0)
         {
@@ -2011,8 +2087,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
     [RelayCommand]
     public async Task OpenDuplicateFinderAsync()
     {
-        string targetFolder = ResolveTargetFolderForTool();
-        if (string.IsNullOrWhiteSpace(targetFolder) || !Directory.Exists(targetFolder))
+        string? targetFolder = await ResolveTargetFolderForToolAsync();
+        if (targetFolder is null)
         {
             StatusMessage = "Open or select a valid folder to scan for duplicates.";
             return;
@@ -2034,30 +2110,38 @@ public partial class MainViewModel : ObservableObject, IDisposable
     [RelayCommand]
     public async Task OpenFolderSizeAnalyzerAsync()
     {
-        string targetFolder = ResolveTargetFolderForTool();
-        if (string.IsNullOrWhiteSpace(targetFolder) || !Directory.Exists(targetFolder))
+        string? targetFolder = await ResolveTargetFolderForToolAsync();
+        if (targetFolder is null)
         {
             StatusMessage = "Open or select a valid folder to analyze disk usage.";
             return;
         }
 
         string? requestedTabPath = _dialogService.ShowFolderSizeDialog(_folderSizeAnalyzerService, targetFolder);
-        if (!string.IsNullOrWhiteSpace(requestedTabPath) && Directory.Exists(requestedTabPath))
+        if (!string.IsNullOrWhiteSpace(requestedTabPath))
         {
             await ActivePane.NewTabAsync(requestedTabPath);
             StatusMessage = $"Opened '{requestedTabPath}' in new tab.";
         }
     }
 
-    private string ResolveTargetFolderForTool()
+    /// <summary>The selected folder, else the open one, else the start folder: the first that answers (checked off the UI thread).</summary>
+    private async Task<string?> ResolveTargetFolderForToolAsync()
     {
-        if (ActiveTab?.SelectedItem is { IsDirectory: true } selectedDir && Directory.Exists(selectedDir.FullPath))
-            return selectedDir.FullPath;
+        string?[] candidates =
+        [
+            ActiveTab?.SelectedItem is { IsDirectory: true } selectedDir ? selectedDir.FullPath : null,
+            ActiveTab is { IsUnavailable: false } ? ActiveTab.CurrentPath : null,
+            _settingsService.Current.DefaultStartPath
+        ];
 
-        if (!string.IsNullOrWhiteSpace(ActiveTab?.CurrentPath) && Directory.Exists(ActiveTab.CurrentPath))
-            return ActiveTab.CurrentPath;
+        foreach (string? candidate in candidates)
+        {
+            if (await PathProbe.DirectoryExistsAsync(candidate))
+                return candidate;
+        }
 
-        return _settingsService.Current.DefaultStartPath;
+        return null;
     }
 
     // ─── Image Preview Zoom Controls ───────────────────────────────────────────
@@ -2223,6 +2307,12 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 await tab.RefreshAsync(preserveSelection: true);
         }
     }
+
+    /// <summary>Folder tabs showing <paramref name="folder"/> or a folder inside it.</summary>
+    private List<BrowserTabViewModel> TabsInside(string folder) =>
+        GetAllOpenTabs()
+            .Where(t => !t.IsSearchTab && !string.IsNullOrEmpty(t.CurrentPath) && PathValidator.IsSameOrSubPath(folder, t.CurrentPath))
+            .ToList();
 
     private IEnumerable<BrowserTabViewModel> GetAllOpenTabs()
     {
@@ -2404,8 +2494,14 @@ public partial class MainViewModel : ObservableObject, IDisposable
         if (AvailableUpdate is null)
             return;
 
+        // Ask before the installer starts: once it runs, Orbit has to close.
+        if (!ConfirmStopRunningWork(forUpdate: true))
+            return;
+
         if (_dialogService.ShowUpdateDialog(_updateService, AvailableUpdate))
             RequestCloseForUpdate?.Invoke();
+        else
+            _stopRunningWorkConfirmed = false; // update put off: closing later asks again
     }
 
     public void Dispose()

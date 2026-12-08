@@ -32,6 +32,12 @@ public partial class FileOperationJob : ObservableObject
 {
     private readonly ManualResetEventSlim _pauseGate = new(initialState: true);
     private readonly CancellationTokenSource _cts = new();
+    private readonly TaskCompletionSource _finished = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    /// <summary>Completes when the queue is done with this job: finished, failed or cancelled, half-written files removed.</summary>
+    public Task Finished => _finished.Task;
+
+    internal void MarkFinished() => _finished.TrySetResult();
 
     public Guid Id { get; } = Guid.NewGuid();
     public required string Title { get; init; }
@@ -189,6 +195,15 @@ public sealed class FileOperationQueue : ObservableObject, IDisposable
     /// <summary>Runs after every job, finished or not, with that job.</summary>
     public Func<FileOperationJob, Task>? OnJobFinishedRefresh { get; set; }
 
+    /// <summary>
+    /// Runs on the UI thread when renaming a folder was refused: the app lets go of its own handles inside it (the
+    /// folder watcher of a tab showing that folder or one in it blocks the rename), then the rename is tried again.
+    /// </summary>
+    public Action<string>? ReleaseHandlesUnder { get; set; }
+
+    /// <summary>Runs on the UI thread after a folder was moved by renaming it: (old path, new path).</summary>
+    public Action<string, string>? FolderRenamed { get; set; }
+
     private int _activeJobCount;
     public int ActiveJobCount
     {
@@ -254,10 +269,18 @@ public sealed class FileOperationQueue : ObservableObject, IDisposable
                         job.SummaryText = "Cancelled before start";
                         RecalculateActiveCount();
                     });
+                    job.MarkFinished();
                     continue;
                 }
 
-                await ExecuteJobAsync(job);
+                try
+                {
+                    await ExecuteJobAsync(job);
+                }
+                finally
+                {
+                    job.MarkFinished();
+                }
 
                 if (OnJobFinishedRefresh is not null)
                 {
@@ -294,16 +317,25 @@ public sealed class FileOperationQueue : ObservableObject, IDisposable
 
         try
         {
-            var (totalFiles, totalBytes) = MeasureWorkload(job.SourcePaths, job.CancellationToken);
+            // A move within one drive is a rename: instant, needs no free space and keeps attributes and dates.
+            // Only what cannot be renamed (other drive, name already taken) is measured and copied below.
+            IReadOnlyList<string> toTransfer = job.SourcePaths;
+            int renamed = 0;
+            if (job.IsMove)
+                toTransfer = MoveByRenaming(job, out renamed);
+
+            var (totalFiles, totalBytes) = toTransfer.Count > 0 ? MeasureWorkload(toTransfer, job.CancellationToken) : (0, 0L);
+            totalFiles += renamed;
             UpdateJob(job, () =>
             {
                 job.TotalFiles = Math.Max(1, totalFiles);
                 job.TotalBytes = totalBytes;
+                job.ProcessedFiles = renamed;
             });
 
             var stopwatch = Stopwatch.StartNew();
             long transferredBytes = 0;
-            int processedFiles = 0;
+            int processedFiles = renamed;
             ConflictResolution? stickyConflict = null;
             long lastUiReportMs = 0;
 
@@ -343,7 +375,7 @@ public sealed class FileOperationQueue : ObservableObject, IDisposable
                 });
             }
 
-            foreach (string rawSource in job.SourcePaths)
+            foreach (string rawSource in toTransfer)
             {
                 job.CancellationToken.ThrowIfCancellationRequested();
                 job.WaitIfPaused();
@@ -449,11 +481,11 @@ public sealed class FileOperationQueue : ObservableObject, IDisposable
                             job.IsMove,
                             overwrite,
                             job,
-                            (fileName, bytesDelta, fileDone) =>
+                            (fileName, bytesDelta, filesDone) =>
                             {
                                 transferredBytes += bytesDelta;
-                                if (fileDone) processedFiles++;
-                                ReportProgress(fileName, force: fileDone);
+                                processedFiles += filesDone;
+                                ReportProgress(fileName, force: filesDone > 0);
                             });
                     }
 
@@ -484,7 +516,9 @@ public sealed class FileOperationQueue : ObservableObject, IDisposable
                 else
                 {
                     job.Status = JobStatus.Completed;
-                    job.SummaryText = $"Completed ({processedFiles:N0} file{(processedFiles == 1 ? "" : "s")})";
+                    job.SummaryText = renamed > 0 && processedFiles == renamed
+                        ? $"Completed ({renamed:N0} item{(renamed == 1 ? "" : "s")} moved)" // renamed folders: no file count
+                        : $"Completed ({processedFiles:N0} file{(processedFiles == 1 ? "" : "s")})";
                 }
                 RecalculateActiveCount();
             });
@@ -563,7 +597,7 @@ public sealed class FileOperationQueue : ObservableObject, IDisposable
             FileTransferCommit.MoveFile(tempFile, destFile, overwrite, job.CancellationToken, job.WaitIfPaused);
 
             if (isMove)
-                File.Delete(sourceFile);
+                DeleteFileEvenIfReadOnly(sourceFile); // the copy is in place: a read-only source must not fail the move
         }
         catch
         {
@@ -572,25 +606,149 @@ public sealed class FileOperationQueue : ObservableObject, IDisposable
         }
     }
 
-    private static void TransferDirectoryWithProgress(
+    /// <summary>
+    /// The first step of a move: renames every item that stays on its drive and whose name is free in the
+    /// destination. Returns the items left to copy (other drive, name taken, or not movable into the destination).
+    /// </summary>
+    private List<string> MoveByRenaming(FileOperationJob job, out int renamed)
+    {
+        var rest = new List<string>();
+        renamed = 0;
+        foreach (string rawSource in job.SourcePaths)
+        {
+            job.CancellationToken.ThrowIfCancellationRequested();
+            job.WaitIfPaused();
+
+            string sourcePath = PathValidator.NormalizePath(rawSource);
+            string itemName = Path.GetFileName(sourcePath);
+            string targetPath = Path.Combine(job.DestinationDirectory, itemName);
+            bool isDir = Directory.Exists(sourcePath);
+
+            // Everything else (missing source, same folder, into itself, name taken) keeps its handling below.
+            if (!SameRoot(sourcePath, targetPath) ||
+                (!isDir && !File.Exists(sourcePath)) ||
+                string.IsNullOrEmpty(itemName) ||
+                PathValidator.PathsEqual(Path.GetDirectoryName(sourcePath), job.DestinationDirectory) ||
+                (isDir && PathValidator.IsSameOrSubPath(sourcePath, targetPath)) ||
+                PathValidator.EntryExists(targetPath))
+            {
+                rest.Add(rawSource);
+                continue;
+            }
+
+            try
+            {
+                if (isDir)
+                    MoveDirectoryReleasingHandles(sourcePath, targetPath);
+                else
+                    FileTransferCommit.MoveFile(sourcePath, targetPath, overwrite: false, job.CancellationToken, job.WaitIfPaused);
+            }
+            catch (IOException ex) when (IsNotSameDevice(ex))
+            {
+                rest.Add(rawSource); // same drive letter, different volume (a mounted folder): copy it
+                continue;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                _logger.Error("Queue", $"Could not move '{sourcePath}'.", ex);
+                job.Errors.Add(isDir && IsInUseOrDenied(ex)
+                    ? $"'{itemName}': could not be moved, nothing was changed. A file in it may be open in another program, or access was denied. ({ex.Message})"
+                    : $"'{itemName}': {ex.Message}");
+                UpdateJob(job, () => job.RecordItem(rawSource, JobItemOutcome.Failed));
+                continue;
+            }
+
+            renamed++;
+            int done = renamed;
+            UpdateJob(job, () =>
+            {
+                job.RecordItem(rawSource, JobItemOutcome.Done, targetPath);
+                job.CurrentFileName = itemName;
+                job.ProcessedFiles = done;
+            });
+        }
+
+        return rest;
+    }
+
+    /// <summary>
+    /// Renames a folder. If Windows refuses because something has it open, Orbit first lets go of its own handles
+    /// (<see cref="ReleaseHandlesUnder"/>) and tries a few more times; another program's open file still fails it.
+    /// </summary>
+    private void MoveDirectoryReleasingHandles(string source, string target)
+    {
+        for (int attempt = 1; ; attempt++)
+        {
+            try
+            {
+                Directory.Move(source, target);
+                break;
+            }
+            catch (Exception ex) when ((ex is IOException or UnauthorizedAccessException) && IsInUseOrDenied(ex) && attempt < 4)
+            {
+                if (attempt == 1 && ReleaseHandlesUnder is { } release)
+                    DispatchUi(() => release(source));
+                Thread.Sleep(100 * attempt);
+            }
+        }
+
+        if (FolderRenamed is { } renamed)
+            DispatchUi(() => renamed(source, target));
+    }
+
+    private void TransferDirectoryWithProgress(
         DirectoryInfo source,
         string destDir,
         bool isMove,
         bool overwrite,
         FileOperationJob job,
-        Action<string, long, bool> onProgress)
+        Action<string, long, int> onProgress)
     {
         job.CancellationToken.ThrowIfCancellationRequested();
         job.WaitIfPaused();
 
-        Directory.CreateDirectory(destDir);
-
         if ((source.Attributes & FileAttributes.ReparsePoint) != 0)
         {
+            // A junction or folder link: recreate the link, never copy what it points to.
+            if (!PathValidator.EntryExists(destDir))
+                RecreateFolderLink(source, destDir);
             if (isMove)
-                Directory.Delete(source.FullName, recursive: false);
+                Directory.Delete(source.FullName, recursive: false); // removes the link only
             return;
         }
+
+        // Moving into an existing folder on the same drive: move file by file (renames), no copying.
+        bool renameItems = isMove && SameRoot(source.FullName, destDir);
+        TransferTree(source, destDir, renameItems, overwrite, job, onProgress);
+
+        if (!isMove)
+            return;
+
+        if (renameItems)
+        {
+            if (!DeleteEmptiedTree(source))
+                throw new IOException($"Some items could not be moved and are still in '{source.FullName}'.");
+        }
+        else
+        {
+            DeleteTreeEvenIfReadOnly(source); // everything was copied; only now remove the source
+        }
+    }
+
+    private void TransferTree(
+        DirectoryInfo source,
+        string destDir,
+        bool renameItems,
+        bool overwrite,
+        FileOperationJob job,
+        Action<string, long, int> onProgress)
+    {
+        job.CancellationToken.ThrowIfCancellationRequested();
+        job.WaitIfPaused();
+
+        if (File.Exists(destDir))
+            throw new IOException($"Cannot merge folder '{source.Name}' onto an existing file of the same name.");
+        Directory.CreateDirectory(destDir);
 
         foreach (FileInfo file in source.EnumerateFiles())
         {
@@ -602,31 +760,142 @@ public sealed class FileOperationQueue : ObservableObject, IDisposable
             TransferFileWithProgress(
                 file.FullName,
                 targetFile,
-                isMove: false,
+                isMove: renameItems,
                 overwrite: overwrite,
                 job,
-                delta => onProgress(file.Name, delta, false));
+                delta => onProgress(file.Name, delta, 0));
 
-            onProgress(file.Name, 0, true);
+            onProgress(file.Name, 0, 1);
         }
 
         foreach (DirectoryInfo sub in source.EnumerateDirectories())
         {
             job.CancellationToken.ThrowIfCancellationRequested();
+            job.WaitIfPaused();
             string targetSub = Path.Combine(destDir, sub.Name);
+            bool isLink = (sub.Attributes & FileAttributes.ReparsePoint) != 0;
 
-            if ((sub.Attributes & FileAttributes.ReparsePoint) != 0)
+            if (renameItems && !PathValidator.EntryExists(targetSub))
             {
-                Directory.CreateDirectory(targetSub);
+                // A whole subfolder that is new to the destination moves in one rename.
+                var (files, bytes) = isLink ? (0, 0L) : CountTree(sub, job.CancellationToken);
+                if (isLink)
+                    Directory.Move(sub.FullName, targetSub);
+                else
+                    MoveDirectoryReleasingHandles(sub.FullName, targetSub);
+                onProgress(sub.Name, bytes, files);
                 continue;
             }
 
-            TransferDirectoryWithProgress(sub, targetSub, isMove: false, overwrite: overwrite, job, onProgress);
+            if (isLink)
+            {
+                // Copying: recreate the link. Moving onto an existing folder: leave the link where it is.
+                if (!renameItems && !PathValidator.EntryExists(targetSub))
+                    RecreateFolderLink(sub, targetSub);
+                continue;
+            }
+
+            TransferTree(sub, targetSub, renameItems, overwrite, job, onProgress);
+        }
+    }
+
+    /// <summary>A link to the same place if Windows allows it (symbolic link), else an empty folder as before.</summary>
+    private static void RecreateFolderLink(DirectoryInfo link, string targetPath)
+    {
+        string? linkTarget = null;
+        try { linkTarget = link.LinkTarget; } catch { }
+
+        if (!string.IsNullOrEmpty(linkTarget))
+        {
+            try
+            {
+                Directory.CreateSymbolicLink(targetPath, linkTarget);
+                return;
+            }
+            catch
+            {
+                // Creating links needs Developer Mode or admin rights.
+            }
         }
 
-        if (isMove)
-            Directory.Delete(source.FullName, recursive: true);
+        Directory.CreateDirectory(targetPath);
     }
+
+    /// <summary>Removes the folders a file-by-file move left empty. False if something is still in them.</summary>
+    private static bool DeleteEmptiedTree(DirectoryInfo dir)
+    {
+        bool empty = true;
+        foreach (DirectoryInfo sub in dir.EnumerateDirectories())
+        {
+            if ((sub.Attributes & FileAttributes.ReparsePoint) != 0 || !DeleteEmptiedTree(sub))
+                empty = false;
+        }
+
+        if (!empty || dir.EnumerateFileSystemInfos().Any())
+            return false;
+
+        if ((dir.Attributes & FileAttributes.ReadOnly) != 0)
+            dir.Attributes &= ~FileAttributes.ReadOnly;
+        dir.Delete(recursive: false);
+        return true;
+    }
+
+    /// <summary>Deletes a copied source folder. Read-only files (e.g. in .git) would otherwise stop it halfway.</summary>
+    private static void DeleteTreeEvenIfReadOnly(DirectoryInfo dir)
+    {
+        foreach (FileInfo file in dir.EnumerateFiles())
+        {
+            if ((file.Attributes & FileAttributes.ReadOnly) != 0)
+                file.Attributes &= ~FileAttributes.ReadOnly;
+            file.Delete();
+        }
+
+        foreach (DirectoryInfo sub in dir.EnumerateDirectories())
+        {
+            if ((sub.Attributes & FileAttributes.ReparsePoint) != 0)
+                sub.Delete(recursive: false); // the link only, never what it points to
+            else
+                DeleteTreeEvenIfReadOnly(sub);
+        }
+
+        if ((dir.Attributes & FileAttributes.ReadOnly) != 0)
+            dir.Attributes &= ~FileAttributes.ReadOnly;
+        dir.Delete(recursive: false);
+    }
+
+    private static void DeleteFileEvenIfReadOnly(string path)
+    {
+        FileAttributes attrs = File.GetAttributes(path);
+        if ((attrs & FileAttributes.ReadOnly) != 0)
+            File.SetAttributes(path, attrs & ~FileAttributes.ReadOnly);
+        File.Delete(path);
+    }
+
+    private static (int Files, long Bytes) CountTree(DirectoryInfo dir, CancellationToken ct)
+    {
+        int count = 0;
+        long bytes = 0;
+        var opts = new EnumerationOptions { IgnoreInaccessible = true, RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint };
+        foreach (FileInfo fi in dir.EnumerateFiles("*", opts))
+        {
+            ct.ThrowIfCancellationRequested();
+            count++;
+            try { bytes += fi.Length; } catch { }
+        }
+        return (count, bytes);
+    }
+
+    private static bool SameRoot(string a, string b)
+    {
+        string? rootA = Path.GetPathRoot(a);
+        return !string.IsNullOrEmpty(rootA) && string.Equals(rootA, Path.GetPathRoot(b), StringComparison.OrdinalIgnoreCase);
+    }
+
+    // ERROR_NOT_SAME_DEVICE: the rename would cross volumes.
+    private static bool IsNotSameDevice(Exception ex) => (ex.HResult & 0xFFFF) == 17;
+
+    // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION.
+    private static bool IsInUseOrDenied(Exception ex) => (ex.HResult & 0xFFFF) is 5 or 32 or 33;
 
     private static (int FileCount, long TotalBytes) MeasureWorkload(IReadOnlyList<string> paths, CancellationToken ct)
     {
@@ -713,6 +982,26 @@ public sealed class FileOperationQueue : ObservableObject, IDisposable
         else
         {
             action();
+        }
+    }
+
+    /// <summary>
+    /// Cancels every job and waits up to <paramref name="timeout"/> for the running one to stop, so its
+    /// half-written file is removed before the app exits. Jobs still waiting simply never start.
+    /// </summary>
+    public async Task CancelAllAsync(TimeSpan timeout)
+    {
+        var running = Jobs.Where(j => j.Status is JobStatus.Running or JobStatus.Paused).ToList();
+        foreach (FileOperationJob job in Jobs.Where(j => j.IsActive).ToList())
+            job.Cancel();
+
+        try
+        {
+            await Task.WhenAll(running.Select(j => j.Finished)).WaitAsync(timeout);
+        }
+        catch (TimeoutException)
+        {
+            _logger.Warn("Queue", "A cancelled job did not stop in time; exiting anyway.");
         }
     }
 

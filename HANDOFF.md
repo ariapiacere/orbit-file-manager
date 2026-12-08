@@ -1,5 +1,65 @@
 # Engineering Handoff — Orbit File Manager (For Claude)
 
+## 2026-12-08 (later) — Same-drive moves rename, closing asks before cancelling copies, offline paths never freeze
+
+Items 1–3 of the improvement plan (review of 1.2.10).
+
+**1. A move within one drive is a rename** (`FileOperationQueue`).
+- `MoveByRenaming` runs first in a move job: every item whose name is free in the destination and whose path has the
+  same root is moved with `Directory.Move` / `FileTransferCommit.MoveFile`. Instant, no free space needed, keeps
+  attributes, dates, ACLs and links. Only the rest is measured (`MeasureWorkload`) and copied.
+- `ERROR_NOT_SAME_DEVICE` (17, e.g. a mounted folder under the same letter) falls back to the copy.
+- **Pitfall: a FileSystemWatcher on a folder or any folder inside it makes Windows refuse to rename it** (access
+  denied). Every Orbit tab watches its folder, so `MoveDirectoryReleasingHandles` calls
+  `FileOperationQueue.ReleaseHandlesUnder` (MainViewModel: `ReleaseWatcher()` on the tabs inside) and retries 3×;
+  after the rename `FolderRenamed` sends those tabs to the folder's new place. Harness mode `movewatched` covers it.
+- A locked folder (a file in it open without delete sharing) fails with "could not be moved, nothing was changed… may
+  be open in another program". It is deliberately *not* copied: copy-then-delete would leave two copies.
+- Moving into an existing folder on the same drive (conflict → Overwrite) moves file by file and renames whole
+  subfolders that are new to the destination (`TransferTree` with `renameItems`). Then `DeleteEmptiedTree` removes
+  the emptied source; anything left (skipped) is reported, never deleted.
+- Cross-drive moves still copy everything first and delete the source only at the end (cancel = source intact).
+  `DeleteTreeEvenIfReadOnly` / `DeleteFileEvenIfReadOnly` clear read-only first (a `.git\objects` file used to fail
+  the move after the whole copy). Links inside are recreated as symbolic links when Windows allows it
+  (`RecreateFolderLink`, needs Developer Mode / admin), else an empty folder as before; never followed.
+- Summary for renamed items: "Completed (N items moved)".
+- Pitfall: `Directory.Delete(recursive: true)` on a tree containing a junction can remove the junction and still
+  throw "access denied" (seen in tests). Product code removes links with `Delete(recursive: false)`.
+
+**2. Closing or updating asks before it cancels copies** (`MainWindow.Window_Closing`, `MainViewModel`).
+- `ConfirmStopRunningWork(forUpdate)` → "Close Orbit" / "Update Orbit" dialog with [Keep Orbit Open] and
+  [Cancel and Close] / [Cancel and Update] (`ConfirmAction` got an optional `cancelButtonLabel`). It also covers a
+  running delete (`_deleteRunning`). Asked once: the close that follows an accepted update does not ask again.
+- `InstallUpdate` asks *before* the update dialog (once the installer runs, Orbit has to close).
+- On close with copies running: the close is cancelled, the window is disabled, `FileOperationQueue.CancelAllAsync`
+  cancels every job and waits ≤ 3 s (`FileOperationJob.Finished`) so the running copy deletes its part file, then the
+  window closes for real.
+- Not done: marking part files Hidden, and cleaning stale `.orbit_part_` files left by a crash.
+
+**3. Offline network paths never freeze the window** (`Utilities/PathProbe.cs`).
+- `PathProbe.GetKindAsync` / `DirectoryExistsAsync`: the check runs on a worker thread with a 2.5 s limit. A drive or
+  server (`LocationKey`: `\\server` or `X:`) that does not answer is "unreachable" for 20 s and is not asked again;
+  F5 (`RefreshAsync`) calls `PathProbe.Reset()`.
+- Used by: address bar / favorites / tree clicks (`NavigateToPathAsync` file check), `NewTabAsync` (a named folder now
+  opens as is), sync navigation (`MirrorNavigateAsync`), search defaults, Open Containing Folder, Favorites drop,
+  checksum tool (now `OpenChecksumToolAsync`), duplicate finder / folder size (`ResolveTargetFolderForToolAsync`).
+- No disk check at all: settings save (`Sanitize` only fills a blank start folder; an offline start folder is kept and
+  opens as an unavailable tab), Copy/Move to other pane (uses `IsUnavailable`; the queue checks the destination),
+  Favorites DragOver (format only), drop on a tab, Add to Favorites (the folder was just listed).
+- Quick Access uses `SpecialFolderOption.DoNotVerify` and checks only local folders (redirected Documents on a server).
+- A network folder's watcher is created on a worker thread (`StartNetworkWatcherAsync`); it is polled meanwhile.
+- Measured with `\\192.0.2.1` (the plain check takes 21 s): longest UI stall 1–43 ms for address bar, second click,
+  view switch with that start folder, new tab, Favorites drop and copy to an offline pane.
+- Not covered: the checks inside the tool dialogs (Advanced Search, Checksums, Duplicates, Folder Size, Settings) on a
+  path picked in the dialog.
+
+Tests: `QueuedMoveTests` (7: rename keeps attributes/dates, merge file by file, junction kept, watched folder, open file → nothing
+changed, only the taken name asks, `CancelAllAsync` removes the part file) and `OfflinePathTests` (8); 195 pass.
+UI harness (scratchpad) new modes: `offline` (6 checks), `movewatched` (4), `movefallback` (cross-root move via `subst`: read-only
+sources removed, cancel leaves the source whole) and `closeprompt` (Keep Orbit Open / update prompt / Cancel and
+Close removes the part file). All other modes pass except `copyrepro`, a one-off repro whose `R:\` project folder no
+longer exists.
+
 ## 2026-12-08 — 1.2.11 hotfix: review findings on the 1.2.10 tile views
 
 A review of 1.2.10 found five problems in the new code and one older one. All are fixed:

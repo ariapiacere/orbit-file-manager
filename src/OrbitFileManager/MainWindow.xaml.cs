@@ -318,9 +318,9 @@ public partial class MainWindow : Window
 
     private void FavoritesSection_DragOver(object sender, DragEventArgs e)
     {
-        if (e.Data.GetDataPresent(DataFormats.FileDrop) &&
-            e.Data.GetData(DataFormats.FileDrop) is string[] paths &&
-            paths.Any(Directory.Exists))
+        // Runs on every mouse move: no disk checks here (an item from an offline share froze the window).
+        // The drop keeps only the folders.
+        if (e.Data.GetDataPresent(DataFormats.FileDrop))
         {
             e.Effects = DragDropEffects.Link;
         }
@@ -336,7 +336,7 @@ public partial class MainWindow : Window
         if (e.Data.GetDataPresent(DataFormats.FileDrop) &&
             e.Data.GetData(DataFormats.FileDrop) is string[] paths)
         {
-            _viewModel.DropPathsIntoFavorites(paths);
+            _ = _viewModel.DropPathsIntoFavoritesAsync(paths);
             e.Handled = true;
         }
     }
@@ -588,15 +588,37 @@ public partial class MainWindow : Window
                 await _viewModel.OpenFolderSizeAnalyzerAsync();
                 return true;
             case OrbitShortcutAction.CalculateChecksums:
-                _viewModel.OpenChecksumTool();
+                _ = _viewModel.OpenChecksumToolAsync();
                 return true;
             default:
                 return false;
         }
     }
 
-    private void Window_Closing(object? sender, CancelEventArgs e)
+    private bool _transfersStopped;
+
+    private async void Window_Closing(object? sender, CancelEventArgs e)
     {
+        if (!_transfersStopped && _viewModel.HasActiveTransfers)
+        {
+            // Never cancel copies or moves without asking, and give the current one a moment to clean up.
+            e.Cancel = true;
+            if (!_viewModel.ConfirmStopRunningWork(forUpdate: false))
+                return;
+
+            IsEnabled = false; // no new work while the current copy stops (at most a few seconds)
+            await _viewModel.StopTransfersAsync();
+            _transfersStopped = true;
+            Close();
+            return;
+        }
+
+        if (!_transfersStopped && !_viewModel.ConfirmStopRunningWork(forUpdate: false))
+        {
+            e.Cancel = true; // a delete is running
+            return;
+        }
+
         SaveWindowAndSession();
         _viewModel.Dispose();
     }

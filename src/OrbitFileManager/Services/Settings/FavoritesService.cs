@@ -49,9 +49,11 @@ public sealed class FavoritesService
 
         foreach (var (label, specialFolder) in candidates)
         {
-            string folderPath = Environment.GetFolderPath(specialFolder);
+            // Documents & co. can be redirected to a server. Checking such a folder while the server is offline
+            // froze startup, so only local folders are checked; a network one is listed and reports itself if offline.
+            string folderPath = Environment.GetFolderPath(specialFolder, Environment.SpecialFolderOption.DoNotVerify);
             if (!string.IsNullOrWhiteSpace(folderPath) &&
-                Directory.Exists(folderPath) &&
+                (IsOnNetwork(folderPath) || Directory.Exists(folderPath)) &&
                 !results.Any(r => PathValidator.PathsEqual(r.Path, folderPath)))
             {
                 results.Add(new FavoriteItem { Name = label, Path = folderPath, Category = "QuickAccess" });
@@ -59,6 +61,22 @@ public sealed class FavoritesService
         }
 
         return results;
+    }
+
+    private static bool IsOnNetwork(string path)
+    {
+        if (path.StartsWith(@"\\", StringComparison.Ordinal))
+            return true;
+
+        try
+        {
+            string? root = Path.GetPathRoot(path);
+            return !string.IsNullOrEmpty(root) && new DriveInfo(root).DriveType == DriveType.Network;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     public List<FavoriteItem> LoadFavorites()

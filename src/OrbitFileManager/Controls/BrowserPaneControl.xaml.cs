@@ -607,8 +607,8 @@ public partial class BrowserPaneControl : UserControl
         if (e.Data.GetDataPresent(DataFormats.FileDrop) &&
             e.Data.GetData(DataFormats.FileDrop) is string[] droppedFiles &&
             sender is FrameworkElement { DataContext: BrowserTabViewModel destTab } &&
-            !destTab.IsSearchTab &&
-            Directory.Exists(destTab.CurrentPath) &&
+            destTab is { IsSearchTab: false, IsUnavailable: false } &&
+            !string.IsNullOrEmpty(destTab.CurrentPath) && // no disk check while dropping; the queue checks it off the UI thread
             MainVm is not null)
         {
             bool isMove = DetermineDropIsMove(e.KeyStates, droppedFiles[0], destTab.CurrentPath);
