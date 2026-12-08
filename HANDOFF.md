@@ -1,5 +1,83 @@
 # Engineering Handoff — Orbit File Manager (For Claude)
 
+## 2026-12-08 (night) — One copy engine; copies keep attributes, dates and the download mark; long names copy
+
+Items 10 (first half) and 7 of the improvement plan. 1.2.13 is released; this is not.
+
+**10. One engine.** `FileOperationService.TransferItemsAsync` and its private copy code (a second engine that only
+`MainViewModel.RunFileTransferAsync` used, and that never ran) are gone, with `RunFileTransferAsync` and the
+`QueuedTransferHandler` hook. Every copy and move calls `MainViewModel.QueueTransfer` → `FileOperationQueue`.
+`FileOperationService` keeps create, rename, delete and the clipboard. Copy/Move to Other Pane are now plain
+(synchronous) commands. Tests that ran on both engines run on the queue only (`QueueRunner` test helper).
+Not done: the MainViewModel slices the plan also asked for (file-commands coordinator, search session); the
+search session belongs with item 5.
+
+**7. What a copy keeps** (`Services/FileOperations/FileCopier.cs`, the one place a file is copied).
+- `CopyFileEx` into a part file next to the target (`COPY_FILE_FAIL_IF_EXISTS | ALLOW_DECRYPTED_DESTINATION`).
+  It copies every data stream (so `Zone.Identifier`, the downloaded-from-the-internet mark), the attributes
+  (ReadOnly, Hidden, System, Archive; not NotContentIndexed) and the modified date. Not the created date.
+- In its progress callback, once stream 1 (the content) is complete: `SetFileTime` (created date) and
+  `FlushFileBuffers`, on the handle CopyFileEx has open. Re-opening the file to do that cost ~1/3 of the time for
+  small files. Fallback if the callback never saw the content complete (not seen): open, set, flush.
+- Then `FileTransferCommit.MoveFile` renames it onto the target (a read-only part file renames fine).
+- Callback rules: nothing may be thrown back into CopyFileEx. Exceptions (incl. `WaitIfPaused` cancelling) are
+  kept, `PROGRESS_CANCEL` is returned, and they are rethrown after. Cancel → `ERROR_REQUEST_ABORTED` (1235) →
+  `OperationCanceledException`; CopyFileEx deletes its partial file and `DeletePartFile` makes sure.
+- Paths of 240+ characters get `\\?\` / `\\?\UNC\` (`LongPath`): CopyFileEx is not long-path aware.
+- Part file: `.{guid:N}.orbit_part` (44 characters whatever the name, so a 230-character name copies; it used to
+  be `.{name}.orbit_part_{guid}`, +45 characters, which failed at 211+). **Pitfall: no `~` in it.** .NET's
+  `Path.GetFullPath` treats a path containing `~` as a possible 8.3 short name and calls `GetLongPathName`, which
+  reads the disk. `PathValidator.NormalizePath` runs on every listed item when tags exist (`DecorateItems`), and
+  with a part file `.~…` the UI thread waited up to 0.65 s while a 1 GB copy was being flushed. Same cost today
+  for any user file with `~` in its name (Office `~$x.docx`, `name~1`), once per item per folder load, on the UI
+  thread, a network round trip on a NAS. Not changed here (plan item 6 suggested looking tags up by `FullPath`).
+- Folders: `TransferTree` remembers whether it created the folder; after its contents are in,
+  `CopyFolderMetadata` sets attributes (not Archive) and created/modified dates. A folder merged into is left as
+  it was. Same-drive moves rename (unchanged), so they kept everything already.
+- Not copied: ACLs (as before). Copying to FAT/exFAT drops the streams silently (as `File.Copy` and cmd `copy`
+  do; not tested here, no FAT volume without admin).
+
+**Progress no longer waits for the UI thread** (`FileOperationQueue`).
+- Every job update was a blocking `Dispatcher.Invoke` (per file), so a busy UI thread slowed the copy 3×.
+  `UpdateJob` now posts (`BeginInvoke`). All job updates use one priority, `JobUiPriority = Background`
+  (below input and rendering), so they run in order. `WaitForUi()` (an `Invoke` at that priority, ≤5 s) runs
+  before `MarkFinished`, so whoever awaits `Finished` sees the final state.
+- `LatestProgress`: progress keeps only the newest update; one that arrives after the job paused or stopped is
+  dropped (it would overwrite "Paused"). The final update sets `ProcessedFiles`/`CompletedBytes` itself.
+- `OutcomeBatch`: item outcomes reach the UI in batches (`FileOperationJob.RecordItems`, one `ItemsToolTip`
+  change per batch). One by one, 2,000 items rebuilt the hover text 2,000 times and kept input waiting 0.75 s.
+
+Measured in the real app (harness `copyperf`; 1.2.13 numbers from the same harness built against HEAD):
+
+| | 1.2.13 | now |
+|---|---|---|
+| 2,000 × 4 KB files | 2.4–7.8 s | 1.9–2.4 s |
+| same, UI thread busy 75 % | 7.7–8.7 s | 1.8–2.1 s |
+| longest wait for input during it | 37–62 ms | 42–88 ms |
+| 1 GB file | 385–1,348 MB/s | 740–1,560 MB/s (disk-bound, varies) |
+| longest UI stall during the 1 GB copy | 3–13 ms | 3–4 ms |
+| attributes, dates, download mark, 230-char name, folder dates (copy and cross-drive move) | all lost / name fails | all kept |
+
+Standalone (scratch benchmark, 2,000 × 4 KB): old FileStream engine 3.2–4.3 s; CopyFileEx + reopen to flush
+3.5 s; CopyFileEx + flush on its own handle 2.1 s. Not measured: NAS-to-same-NAS copy (server-side copy is the
+expected gain; needs a share we may write to).
+
+Tests: `CopyKeepsMetadataTests` (10: copy keeps attributes, created/modified dates, Zone.Identifier, hidden folder
+dates, hidden+system file, empty file, a 230-character name; the same for a move to another drive letter via
+`subst`; merging leaves the existing folder alone; a read-only copy is replaced by the next copy; part-file name;
+`LongPath`; every byte reported once; cancel halfway leaves nothing; a callback exception comes back as itself).
+Old-engine tests moved to the queue. 217 pass. Harness: new mode `copyperf` (above); part-file checks match
+`.orbit_part` anywhere in the name (`PartFiles`); `QueueTransfer` replaces `EnqueueOrRunTransferAsync` /
+`QueuedTransferHandler`.
+
+Regression (`runall.sh`, all modes): copyperf 25, movewatched 4, movefallback 9, closeprompt 7, queuebar 9,
+clipboard 9, newfolder 11, targetrefresh 5, renamewatched 10, tagfollow 12, renamejump 27, drives 11, fitcolumns 26,
+favdock 8, viewswitch 11, tiles 23, listkeys 11 — all pass. `offline` failed once in the full run (view switch with an
+offline start folder stuck 349 ms; limit 300) and then passed 6/6 in two reruns after a 2-minute idle gap (43–64 ms).
+Back-to-back `offline` runs fail "second click is not asked again" because of the SMB negative cache: always run
+`offline` alone, after a pause. Note: that view switch measured 3 ms in the 09:52 run (before 1.2.12/1.2.13) and
+43–64 ms now; this batch does not touch view switching or settings; which change moved it is not measured.
+
 ## 2026-12-08 (evening) — Only touched tabs reload; tags follow renames and moves; renaming a watched folder works
 
 Items 4 and 6 of the improvement plan, plus the rename bug they exposed. 1.2.12 is released; this is not.

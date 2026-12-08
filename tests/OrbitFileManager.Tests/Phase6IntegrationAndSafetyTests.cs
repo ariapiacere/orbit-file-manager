@@ -34,16 +34,12 @@ public sealed class Phase6IntegrationAndSafetyTests : IDisposable
         string unicodeFile = Path.Combine(deepDir, "รายงาน_สรุป_01.txt");
         await File.WriteAllTextAsync(unicodeFile, "Orbit Unicode Content สวัสดี こんにちは", Encoding.UTF8);
 
-        var paths = new AppPathsService(Path.Combine(_tempRoot, "_appUni"));
-        var logger = new StructuredLogger(paths);
-        var fileOps = new FileOperationService(logger);
-
         string destDir = Path.Combine(_tempRoot, "Dest_ปลายทาง");
         Directory.CreateDirectory(destDir);
 
-        var copyRes = await fileOps.TransferItemsAsync([unicodeFile], destDir, isMove: false, null, null, CancellationToken.None);
-        Assert.Equal(1, copyRes.SucceededCount);
-        Assert.False(copyRes.HasErrors);
+        var job = await QueueRunner.RunAsync(_tempRoot, [unicodeFile], destDir, move: false);
+        Assert.Equal(JobStatus.Completed, job.Status);
+        Assert.Empty(job.Errors);
 
         string copiedFile = Path.Combine(destDir, "รายงาน_สรุป_01.txt");
         Assert.True(File.Exists(copiedFile));

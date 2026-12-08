@@ -10,7 +10,8 @@
 - **MVVM Layer**: `MainViewModel`, `BrowserPaneViewModel`, `BrowserTabViewModel`, and `FolderTreeNodeViewModel` powered by `CommunityToolkit.Mvvm`.
 - **Services Layer**:
   - `FileBrowserService` & `ShellIntegrationService`: Low-allocation `FileSystemEnumerable`, `FileSystemWatcher` external change tracking, `SHGetFileInfo` icons/types, `ShellExecuteEx` native Properties dialog, and Explorer `CF_HDROP` + `Preferred DropEffect` clipboard interop.
-  - `FileOperationService` & `FileOperationQueue`: Background channel worker queue with byte-level progress, transfer speed, ETA, Pause/Resume (`ManualResetEventSlim`), Cancel, conflict resolution (`Skip`, `Overwrite`, `Keep Both` + *Apply to All*), staged `.orbit_part_` copy safety, symlink/junction non-recursive deletion safeguards, and Windows Recycle Bin support.
+  - `FileOperationQueue` & `FileCopier`: every copy and move goes through one background channel worker queue with byte-level progress, transfer speed, ETA, Pause/Resume (`ManualResetEventSlim`), Cancel, conflict resolution (`Skip`, `Overwrite`, `Keep Both` + *Apply to All*), same-drive moves by rename, and staged copies: `CopyFileEx` into a `.{guid}.orbit_part` file (all data streams, so the downloaded-from-the-internet mark stays; attributes, created and modified dates; names up to the 255-character limit), flushed to disk, then renamed into place. Copied folders keep their attributes and dates.
+  - `FileOperationService`: create, rename, delete (symlink/junction non-recursive deletion safeguards, Windows Recycle Bin support) and the Explorer clipboard.
   - `BatchRenameService`: Two-column live preview, prefix/suffix/base override, text/Regex replace (with regex timeout protection), capitalization, sequential numbering, character removal, collision & reserved Windows device name validation, atomic two-phase execution, and verified Undo (`Ctrl+Z`).
   - `SearchQueryParser` & `FileSearchService`: Boolean AST parser (`AND`, `OR`, `NOT`, parentheses) with streaming incremental results into dedicated search tabs, regex backtracking timeouts, and saved JSON presets.
   - `PreviewService` & `ThumbnailService`: `IShellItemImageFactory` shell thumbnails with bounded LRU caching, zoomable/checkerboard image preview, non-locking 64 KB text/code preview, PDF header/page visual preview, Windows Property System (`IPropertyStore`) audio/video metadata, and binary PE/hex signature inspection.
@@ -135,7 +136,7 @@ Use a disposable test folder (never test destructive operations on production da
 
 1. **Large File Copy, Pause/Resume & Conflict Resolution**:
    - Open Dual-Pane mode (`Ctrl+Shift+D`), navigate Left and Right panes to two test folders, select a 1 GB+ file, and drag or copy (`Ctrl+C` / `Ctrl+V`) to the other pane.
-   - Verify the expandable **Operation Queue** bar shows real-time MB/s speed, byte progress, and ETA. Click **Pause**, confirm disk transfer halts, then **Resume** or **Cancel** (verifying `.orbit_part_` temporary files are cleaned up on cancel).
+   - Verify the expandable **Operation Queue** bar shows real-time MB/s speed, byte progress, and ETA. Click **Pause**, confirm disk transfer halts, then **Resume** or **Cancel** (verifying `.orbit_part` temporary files are cleaned up on cancel).
    - Paste again into the same folder to trigger the **Conflict Resolution Dialog** and test **Skip**, **Keep Both**, and **Overwrite**.
    - For local-to-NAS replacement, select a folder plus sibling MP4s and choose **Overwrite** with **Apply to all**. Verify the destination videos play the new content. Temporary replacement locks retry for up to 3 seconds; persistent locks show the affected path and error in the queue while preserving the old file.
 2. **Moving Across Drives & USB/Removable Storage**:

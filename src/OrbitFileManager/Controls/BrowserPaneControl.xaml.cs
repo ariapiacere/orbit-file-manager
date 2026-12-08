@@ -612,7 +612,7 @@ public partial class BrowserPaneControl : UserControl
             MainVm is not null)
         {
             bool isMove = DetermineDropIsMove(e.KeyStates, droppedFiles[0], destTab.CurrentPath);
-            _ = MainVm.EnqueueOrRunTransferAsync(droppedFiles, destTab.CurrentPath, isMove);
+            MainVm.QueueTransfer(droppedFiles, destTab.CurrentPath, isMove);
             e.Handled = true;
         }
     }
@@ -1102,7 +1102,7 @@ public partial class BrowserPaneControl : UserControl
         if (isMove && files.All(f => PathValidator.PathsEqual(Path.GetDirectoryName(f), destDir)))
             return;
 
-        _ = MainVm.EnqueueOrRunTransferAsync(files, destDir, isMove);
+        MainVm.QueueTransfer(files, destDir, isMove);
         e.Handled = true;
     }
 

@@ -208,8 +208,6 @@ public partial class MainViewModel : ObservableObject, IDisposable
     public string StorageModeBadge => _pathsService.IsPortable ? "Portable" : "AppData";
     public string StorageRootPath => _pathsService.StorageRoot;
 
-    // Virtual hook so Phase 3 FileOperationQueue can intercept transfers cleanly
-    public Func<IReadOnlyList<string>, string, bool, Task>? QueuedTransferHandler { get; set; }
     // Virtual hook so Phase 4 ThumbnailService can load async thumbnails on tab load
     public Action<BrowserTabViewModel>? TabThumbnailsLoader { get; set; }
 
@@ -279,13 +277,6 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 tab.ReleaseWatcher();
         };
         _operationQueue.FolderRenamed = (oldPath, newPath) => FollowRenamedFolder(oldPath, newPath);
-        QueuedTransferHandler = (sources, dest, move) =>
-        {
-            var job = _operationQueue.EnqueueTransfer(sources, dest, move);
-            ShowOperationQueuePanel = true;
-            StatusMessage = $"Queued: {job.Title}";
-            return Task.CompletedTask;
-        };
 
         LeftPane = new BrowserPaneViewModel(
             "Left",
@@ -940,18 +931,12 @@ public partial class MainViewModel : ObservableObject, IDisposable
     }
 
     [RelayCommand]
-    public async Task CopyToOtherPaneAsync()
-    {
-        await TransferToOtherPaneAsync(isMove: false);
-    }
+    public void CopyToOtherPane() => TransferToOtherPane(isMove: false);
 
     [RelayCommand]
-    public async Task MoveToOtherPaneAsync()
-    {
-        await TransferToOtherPaneAsync(isMove: true);
-    }
+    public void MoveToOtherPane() => TransferToOtherPane(isMove: true);
 
-    private async Task TransferToOtherPaneAsync(bool isMove)
+    private void TransferToOtherPane(bool isMove)
     {
         if (!IsDualPane || ActiveTab is null || ActiveTab.SelectedItems.Count == 0)
             return;
@@ -965,7 +950,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         }
 
         var paths = ActiveTab.SelectedItems.Select(i => i.FullPath).ToList();
-        await EnqueueOrRunTransferAsync(paths, destDir, isMove);
+        QueueTransfer(paths, destDir, isMove);
     }
 
     // ─── Active Pane Tab Shortcuts ─────────────────────────────────────────────
@@ -1678,7 +1663,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
             return;
         }
 
-        await EnqueueOrRunTransferAsync(paths, destination, isMove: isCut);
+        QueueTransfer(paths, destination, isMove: isCut);
 
         if (isCut)
         {
@@ -1696,68 +1681,13 @@ public partial class MainViewModel : ObservableObject, IDisposable
             : $"Nothing copied. {ClipboardAccess.BusyMessage}";
     }
 
-    public async Task EnqueueOrRunTransferAsync(IReadOnlyList<string> sourcePaths, string destinationPath, bool isMove)
+    /// <summary>Every copy and move goes through the queue (one engine: <see cref="FileOperationQueue"/>).</summary>
+    public FileOperationJob QueueTransfer(IReadOnlyList<string> sourcePaths, string destinationPath, bool isMove)
     {
-        if (QueuedTransferHandler is not null)
-        {
-            await QueuedTransferHandler(sourcePaths, destinationPath, isMove);
-            return;
-        }
-
-        await RunFileTransferAsync(sourcePaths, destinationPath, isMove);
-    }
-
-    public async Task RunFileTransferAsync(IReadOnlyList<string> sourcePaths, string destinationPath, bool isMove)
-    {
-        if (IsOperationBusy)
-            return;
-
-        var cts = CancellationHelper.Replace(ref _operationCts);
-
-        IsOperationBusy = true;
-        var progress = new Progress<string>(msg => StatusMessage = msg);
-
-        try
-        {
-            FileOperationResult result = await _fileOperationService.TransferItemsAsync(
-                sourcePaths,
-                destinationPath,
-                isMove,
-                conflictPrompt: _dialogService.ResolveConflictAsync,
-                statusProgress: progress,
-                cancellationToken: cts.Token);
-
-            var changed = new List<string?> { destinationPath };
-            if (isMove)
-                changed.AddRange(AffectedTabs.ParentFolders(sourcePaths));
-            await RefreshTabsShowingAsync(
-                changed,
-                removedTrees: isMove ? sourcePaths : null,
-                select: tab => PathValidator.PathsEqual(tab.CurrentPath, destinationPath) ? result.CreatedOrUpdatedPaths : null);
-
-            if (result.IsCancelled)
-            {
-                StatusMessage = $"Operation cancelled ({result.SucceededCount:N0} completed).";
-            }
-            else if (result.HasErrors)
-            {
-                StatusMessage = $"Completed with {result.Errors.Count} error(s) ({result.SucceededCount:N0} succeeded).";
-                _dialogService.ShowError(
-                    isMove ? "Move Completed with Errors" : "Copy Completed with Errors",
-                    string.Join(Environment.NewLine, result.Errors.Take(10)));
-            }
-            else
-            {
-                string verb = isMove ? "Moved" : "Copied";
-                string skipNote = result.SkippedCount > 0 ? $" ({result.SkippedCount} skipped)" : string.Empty;
-                StatusMessage = $"{verb} {result.SucceededCount:N0} item{(result.SucceededCount == 1 ? "" : "s")}{skipNote}.";
-            }
-        }
-        finally
-        {
-            CancellationHelper.Release(ref _operationCts, cts);
-            IsOperationBusy = false;
-        }
+        var job = _operationQueue.EnqueueTransfer(sourcePaths, destinationPath, isMove);
+        ShowOperationQueuePanel = true;
+        StatusMessage = $"Queued: {job.Title}";
+        return job;
     }
 
     [RelayCommand]

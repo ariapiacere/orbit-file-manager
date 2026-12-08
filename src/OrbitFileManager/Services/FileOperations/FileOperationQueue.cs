@@ -3,11 +3,13 @@ using CommunityToolkit.Mvvm.Input;
 using OrbitFileManager.Models;
 using OrbitFileManager.Services.Settings;
 using OrbitFileManager.Utilities;
+using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.IO;
 using System.Threading.Channels;
 using System.Windows;
+using System.Windows.Threading;
 
 namespace OrbitFileManager.Services.FileOperations;
 
@@ -85,11 +87,18 @@ public partial class FileOperationJob : ObservableObject
     private readonly Dictionary<string, (JobItemOutcome Outcome, string? Target)> _outcomes = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>Records what happened to one source item. Called on the UI thread (or inline without one).</summary>
-    public void RecordItem(string sourcePath, JobItemOutcome outcome, string? targetPath = null)
+    public void RecordItem(string sourcePath, JobItemOutcome outcome, string? targetPath = null) =>
+        RecordItems([(sourcePath, outcome, targetPath)]);
+
+    /// <summary>Records several outcomes, then updates the hover text once (it lists every item).</summary>
+    public void RecordItems(IEnumerable<(string SourcePath, JobItemOutcome Outcome, string? TargetPath)> results)
     {
-        _outcomes[sourcePath] = (outcome, targetPath);
-        if (outcome == JobItemOutcome.Done && targetPath is not null)
-            CreatedPaths.Add(targetPath);
+        foreach (var (sourcePath, outcome, targetPath) in results)
+        {
+            _outcomes[sourcePath] = (outcome, targetPath);
+            if (outcome == JobItemOutcome.Done && targetPath is not null)
+                CreatedPaths.Add(targetPath);
+        }
         OnPropertyChanged(nameof(ItemsToolTip));
     }
 
@@ -188,8 +197,6 @@ public partial class FileOperationJob : ObservableObject
 
 public sealed class FileOperationQueue : ObservableObject, IDisposable
 {
-    private const int CopyBufferSize = 131_072;
-
     private readonly StructuredLogger _logger;
     private readonly Channel<FileOperationJob> _channel = Channel.CreateUnbounded<FileOperationJob>();
     private readonly CancellationTokenSource _shutdownCts = new();
@@ -276,6 +283,7 @@ public sealed class FileOperationQueue : ObservableObject, IDisposable
                         job.SummaryText = "Cancelled before start";
                         RecalculateActiveCount();
                     });
+                    WaitForUi();
                     job.MarkFinished();
                     continue;
                 }
@@ -286,6 +294,7 @@ public sealed class FileOperationQueue : ObservableObject, IDisposable
                 }
                 finally
                 {
+                    WaitForUi(); // its final status is shown before anyone waiting on Finished looks at it
                     job.MarkFinished();
                 }
 
@@ -326,10 +335,12 @@ public sealed class FileOperationQueue : ObservableObject, IDisposable
         {
             // A move within one drive is a rename: instant, needs no free space and keeps attributes and dates.
             // Only what cannot be renamed (other drive, name already taken) is measured and copied below.
+            var outcomes = new OutcomeBatch(job);
+            var progress = new LatestProgress(job);
             IReadOnlyList<string> toTransfer = job.SourcePaths;
             int renamed = 0;
             if (job.IsMove)
-                toTransfer = MoveByRenaming(job, out renamed);
+                toTransfer = MoveByRenaming(job, outcomes, progress, out renamed);
 
             var (totalFiles, totalBytes) = toTransfer.Count > 0 ? MeasureWorkload(toTransfer, job.CancellationToken) : (0, 0L);
             totalFiles += renamed;
@@ -353,6 +364,8 @@ public sealed class FileOperationQueue : ObservableObject, IDisposable
                     return;
 
                 lastUiReportMs = elapsedMs;
+                int files = processedFiles;
+                long bytes = transferredBytes;
                 double pct = totalBytes > 0
                     ? Math.Clamp((double)transferredBytes * 100.0 / totalBytes, 0, 100)
                     : Math.Clamp((double)processedFiles * 100.0 / Math.Max(1, totalFiles), 0, 100);
@@ -370,15 +383,15 @@ public sealed class FileOperationQueue : ObservableObject, IDisposable
                         : $"~{Math.Ceiling(remSec / 60):0}m left";
                 }
 
-                UpdateJob(job, () =>
+                progress.Post(() =>
                 {
                     job.CurrentFileName = currentName;
-                    job.ProcessedFiles = processedFiles;
-                    job.CompletedBytes = transferredBytes;
+                    job.ProcessedFiles = files;
+                    job.CompletedBytes = bytes;
                     job.ProgressPercent = pct;
                     job.SpeedText = speed;
                     job.EtaText = eta;
-                    job.SummaryText = $"{processedFiles:N0}/{job.TotalFiles:N0} files • {FileSizeFormatter.FormatBytes(transferredBytes)} / {FileSizeFormatter.FormatBytes(totalBytes)}";
+                    job.SummaryText = $"{files:N0}/{job.TotalFiles:N0} files • {FileSizeFormatter.FormatBytes(bytes)} / {FileSizeFormatter.FormatBytes(totalBytes)}";
                 });
             }
 
@@ -394,7 +407,7 @@ public sealed class FileOperationQueue : ObservableObject, IDisposable
                 if (!isDir && !isFile)
                 {
                     job.Errors.Add($"Source not found: '{sourcePath}'");
-                    UpdateJob(job, () => job.RecordItem(rawSource, JobItemOutcome.Failed));
+                    outcomes.Post(rawSource, JobItemOutcome.Failed);
                     continue;
                 }
 
@@ -404,7 +417,7 @@ public sealed class FileOperationQueue : ObservableObject, IDisposable
 
                 if (sameFolder && job.IsMove)
                 {
-                    UpdateJob(job, () => job.RecordItem(rawSource, JobItemOutcome.Skipped));
+                    outcomes.Post(rawSource, JobItemOutcome.Skipped);
                     continue;
                 }
 
@@ -422,7 +435,7 @@ public sealed class FileOperationQueue : ObservableObject, IDisposable
                     if (isDir && PathValidator.IsSameOrSubPath(sourcePath, targetPath))
                     {
                         job.Errors.Add($"Cannot {(job.IsMove ? "move" : "copy")} '{itemName}' into itself or its subfolder.");
-                        UpdateJob(job, () => job.RecordItem(rawSource, JobItemOutcome.Failed));
+                        outcomes.Post(rawSource, JobItemOutcome.Failed);
                         continue;
                     }
 
@@ -451,7 +464,7 @@ public sealed class FileOperationQueue : ObservableObject, IDisposable
 
                         if (res == ConflictResolution.Skip)
                         {
-                            UpdateJob(job, () => job.RecordItem(rawSource, JobItemOutcome.Skipped));
+                            outcomes.Post(rawSource, JobItemOutcome.Skipped);
                             continue;
                         }
 
@@ -497,7 +510,7 @@ public sealed class FileOperationQueue : ObservableObject, IDisposable
                     }
 
                     string created = targetPath;
-                    UpdateJob(job, () => job.RecordItem(rawSource, JobItemOutcome.Done, created));
+                    outcomes.Post(rawSource, JobItemOutcome.Done, created);
                 }
                 catch (OperationCanceledException)
                 {
@@ -507,12 +520,14 @@ public sealed class FileOperationQueue : ObservableObject, IDisposable
                 {
                     _logger.Error("Queue", $"Error transferring '{sourcePath}'.", ex);
                     job.Errors.Add($"'{itemName}': {ex.Message}");
-                    UpdateJob(job, () => job.RecordItem(rawSource, JobItemOutcome.Failed));
+                    outcomes.Post(rawSource, JobItemOutcome.Failed);
                 }
             }
 
             UpdateJob(job, () =>
             {
+                job.ProcessedFiles = processedFiles; // the last progress update may have been dropped
+                job.CompletedBytes = transferredBytes;
                 job.ProgressPercent = 100;
                 job.EtaText = string.Empty;
                 if (job.Errors.Count > 0)
@@ -579,45 +594,17 @@ public sealed class FileOperationQueue : ObservableObject, IDisposable
             return;
         }
 
-        string destDir = Path.GetDirectoryName(destFile) ?? throw new IOException("Invalid destination path.");
-        string tempFile = Path.Combine(destDir, $".{Path.GetFileName(destFile)}.orbit_part_{Guid.NewGuid():N}");
+        FileCopier.CopyFile(sourceFile, destFile, overwrite, job.CancellationToken, job.WaitIfPaused, onBytesCopied);
 
-        try
-        {
-            using (var srcStream = new FileStream(sourceFile, FileMode.Open, FileAccess.Read, FileShare.Read, CopyBufferSize, FileOptions.SequentialScan))
-            using (var tmpStream = new FileStream(tempFile, FileMode.CreateNew, FileAccess.Write, FileShare.None, CopyBufferSize))
-            {
-                byte[] buffer = new byte[CopyBufferSize];
-                int read;
-                while ((read = srcStream.Read(buffer, 0, buffer.Length)) > 0)
-                {
-                    job.CancellationToken.ThrowIfCancellationRequested();
-                    job.WaitIfPaused();
-                    tmpStream.Write(buffer, 0, read);
-                    onBytesCopied(read);
-                }
-                tmpStream.Flush(flushToDisk: true);
-            }
-
-            File.SetLastWriteTimeUtc(tempFile, srcInfo.LastWriteTimeUtc);
-
-            FileTransferCommit.MoveFile(tempFile, destFile, overwrite, job.CancellationToken, job.WaitIfPaused);
-
-            if (isMove)
-                DeleteFileEvenIfReadOnly(sourceFile); // the copy is in place: a read-only source must not fail the move
-        }
-        catch
-        {
-            try { if (File.Exists(tempFile)) File.Delete(tempFile); } catch { }
-            throw;
-        }
+        if (isMove)
+            DeleteFileEvenIfReadOnly(sourceFile); // the copy is in place: a read-only source must not fail the move
     }
 
     /// <summary>
     /// The first step of a move: renames every item that stays on its drive and whose name is free in the
     /// destination. Returns the items left to copy (other drive, name taken, or not movable into the destination).
     /// </summary>
-    private List<string> MoveByRenaming(FileOperationJob job, out int renamed)
+    private List<string> MoveByRenaming(FileOperationJob job, OutcomeBatch outcomes, LatestProgress progress, out int renamed)
     {
         var rest = new List<string>();
         renamed = 0;
@@ -661,15 +648,15 @@ public sealed class FileOperationQueue : ObservableObject, IDisposable
                 job.Errors.Add(isDir && IsInUseOrDenied(ex)
                     ? $"'{itemName}': could not be moved, nothing was changed. A file in it may be open in another program, or access was denied. ({ex.Message})"
                     : $"'{itemName}': {ex.Message}");
-                UpdateJob(job, () => job.RecordItem(rawSource, JobItemOutcome.Failed));
+                outcomes.Post(rawSource, JobItemOutcome.Failed);
                 continue;
             }
 
             renamed++;
             int done = renamed;
-            UpdateJob(job, () =>
+            outcomes.Post(rawSource, JobItemOutcome.Done, targetPath);
+            progress.Post(() =>
             {
-                job.RecordItem(rawSource, JobItemOutcome.Done, targetPath);
                 job.CurrentFileName = itemName;
                 job.ProcessedFiles = done;
             });
@@ -759,6 +746,8 @@ public sealed class FileOperationQueue : ObservableObject, IDisposable
 
         if (File.Exists(destDir))
             throw new IOException($"Cannot merge folder '{source.Name}' onto an existing file of the same name.");
+        // A folder merged into keeps its own attributes and dates; one this copy creates gets the source's.
+        bool createdHere = !Directory.Exists(destDir);
         Directory.CreateDirectory(destDir);
 
         foreach (FileInfo file in source.EnumerateFiles())
@@ -808,6 +797,9 @@ public sealed class FileOperationQueue : ObservableObject, IDisposable
 
             TransferTree(sub, targetSub, renameItems, overwrite, job, onProgress);
         }
+
+        if (createdHere)
+            FileCopier.CopyFolderMetadata(source, destDir);
     }
 
     /// <summary>A link to the same place if Windows allows it (symbolic link), else an empty folder as before.</summary>
@@ -979,7 +971,88 @@ public sealed class FileOperationQueue : ObservableObject, IDisposable
         OnPropertyChanged(nameof(CurrentJob));
     }
 
-    private static void UpdateJob(FileOperationJob job, Action action) => DispatchUi(action);
+    /// <summary>
+    /// Job display updates run below input and rendering, so a long copy never makes the window wait for them,
+    /// and all at this one priority, so they run in the order posted.
+    /// </summary>
+    private const DispatcherPriority JobUiPriority = DispatcherPriority.Background;
+
+    /// <summary>
+    /// Changes a job's display on the UI thread without waiting for it, so a busy UI thread does not hold up the
+    /// copy. <see cref="WaitForUi"/> runs before a job counts as finished.
+    /// </summary>
+    private static void UpdateJob(FileOperationJob job, Action action)
+    {
+        if (Application.Current?.Dispatcher is { } dispatcher && !dispatcher.CheckAccess())
+            dispatcher.BeginInvoke(action, JobUiPriority);
+        else
+            action();
+    }
+
+    /// <summary>Waits until the UI thread has applied every change posted so far.</summary>
+    private static void WaitForUi()
+    {
+        if (Application.Current?.Dispatcher is { HasShutdownStarted: false } dispatcher && !dispatcher.CheckAccess())
+        {
+            try { dispatcher.Invoke(() => { }, JobUiPriority, CancellationToken.None, TimeSpan.FromSeconds(5)); }
+            catch (Exception ex) when (ex is TaskCanceledException or InvalidOperationException) { }
+        }
+    }
+
+    /// <summary>
+    /// Progress for the queue row. Only the newest update waits for the UI thread; an older one not yet shown is
+    /// replaced. An update that arrives after the job paused or stopped is dropped (it would overwrite "Paused").
+    /// </summary>
+    private sealed class LatestProgress(FileOperationJob job)
+    {
+        private Action? _latest;
+        private int _scheduled;
+
+        public void Post(Action apply)
+        {
+            Interlocked.Exchange(ref _latest, apply);
+            if (Application.Current?.Dispatcher is not { } dispatcher || dispatcher.CheckAccess())
+                Apply();
+            else if (Interlocked.Exchange(ref _scheduled, 1) == 0)
+                dispatcher.BeginInvoke(Apply, JobUiPriority);
+        }
+
+        private void Apply()
+        {
+            Volatile.Write(ref _scheduled, 0);
+            if (Interlocked.Exchange(ref _latest, null) is { } apply && job.Status == JobStatus.Running)
+                apply();
+        }
+    }
+
+    /// <summary>
+    /// What happened to each item, handed to the UI thread in batches: recording 2,000 items one by one rebuilt the
+    /// hover text 2,000 times and kept input waiting for up to 0.75 s.
+    /// </summary>
+    private sealed class OutcomeBatch(FileOperationJob job)
+    {
+        private readonly ConcurrentQueue<(string, JobItemOutcome, string?)> _pending = new();
+        private int _scheduled;
+
+        public void Post(string sourcePath, JobItemOutcome outcome, string? targetPath = null)
+        {
+            _pending.Enqueue((sourcePath, outcome, targetPath));
+            if (Application.Current?.Dispatcher is not { } dispatcher || dispatcher.CheckAccess())
+                Record();
+            else if (Interlocked.Exchange(ref _scheduled, 1) == 0)
+                dispatcher.BeginInvoke(Record, JobUiPriority);
+        }
+
+        private void Record()
+        {
+            Volatile.Write(ref _scheduled, 0);
+            var batch = new List<(string, JobItemOutcome, string?)>();
+            while (_pending.TryDequeue(out var result))
+                batch.Add(result);
+            if (batch.Count > 0)
+                job.RecordItems(batch);
+        }
+    }
 
     private static void DispatchUi(Action action)
     {

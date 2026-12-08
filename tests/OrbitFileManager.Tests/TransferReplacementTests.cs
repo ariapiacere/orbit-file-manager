@@ -12,13 +12,10 @@ public sealed class TransferReplacementTests : IDisposable
     private readonly string _root = Path.Combine(Path.GetTempPath(), $"OrbitReplaceTests_{Guid.NewGuid():N}");
 
     [Theory]
-    [InlineData(false, false, false)]
-    [InlineData(false, false, true)]
-    [InlineData(true, false, false)]
-    [InlineData(true, false, true)]
-    [InlineData(false, true, false)]
-    [InlineData(true, true, false)]
-    public async Task ReplaceAll_ReplacesFolderAndSiblingVideos(bool queued, bool move, bool reverseOrder)
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public async Task ReplaceAll_ReplacesFolderAndSiblingVideos(bool move, bool reverseOrder)
     {
         string src = Path.Combine(_root, "src");
         string dst = Path.Combine(_root, "dst");
@@ -54,24 +51,14 @@ public sealed class TransferReplacementTests : IDisposable
         }
 
         var logger = new StructuredLogger(new AppPathsService(Path.Combine(_root, "app")));
-        if (queued)
-        {
-            using var queue = new FileOperationQueue(logger) { ConflictResolver = Resolve };
-            var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            queue.OnJobFinishedRefresh = _ => { finished.TrySetResult(); return Task.CompletedTask; };
-            var job = queue.EnqueueTransfer(sources, dst, move);
-            await finished.Task.WaitAsync(TimeSpan.FromSeconds(15));
-            Assert.Empty(job.Errors);
-            Assert.Equal(JobStatus.Completed, job.Status);
-            Assert.Equal(files.Length, job.ProcessedFiles);
-        }
-        else
-        {
-            var service = new FileOperationService(logger);
-            var result = await service.TransferItemsAsync(sources, dst, move, Resolve);
-            Assert.Empty(result.Errors);
-            Assert.Equal(sources.Length, result.SucceededCount);
-        }
+        using var queue = new FileOperationQueue(logger) { ConflictResolver = Resolve };
+        var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        queue.OnJobFinishedRefresh = _ => { finished.TrySetResult(); return Task.CompletedTask; };
+        var job = queue.EnqueueTransfer(sources, dst, move);
+        await finished.Task.WaitAsync(TimeSpan.FromSeconds(15));
+        Assert.Empty(job.Errors);
+        Assert.Equal(JobStatus.Completed, job.Status);
+        Assert.Equal(files.Length, job.ProcessedFiles);
 
         Assert.Equal(1, prompts);
         foreach (var (relative, hash) in expectedHashes)
@@ -80,13 +67,11 @@ public sealed class TransferReplacementTests : IDisposable
             Assert.Equal(!move, File.Exists(Path.Combine(src, relative)));
         }
         Assert.Equal("keep", File.ReadAllText(Path.Combine(dst, "scene", "destination-only.txt")));
-        Assert.Empty(Directory.GetFiles(dst, "*.orbit_part_*", SearchOption.AllDirectories));
+        Assert.Empty(Directory.GetFiles(dst, "*.orbit_part", SearchOption.AllDirectories));
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task CopyReplace_RetriesVideoTemporarilyLockedByReader(bool queued)
+    [Fact]
+    public async Task CopyReplace_RetriesVideoTemporarilyLockedByReader()
     {
         string src = Path.Combine(_root, "src");
         string dst = Path.Combine(_root, "dst");
@@ -107,26 +92,17 @@ public sealed class TransferReplacementTests : IDisposable
         {
             Task<ConflictDecision> Resolve(FileConflictContext _) =>
                 Task.FromResult(new ConflictDecision(ConflictResolution.Overwrite, true));
-            if (queued)
-            {
-                using var queue = new FileOperationQueue(logger) { ConflictResolver = Resolve };
-                var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                queue.OnJobFinishedRefresh = _ => { finished.TrySetResult(); return Task.CompletedTask; };
-                var job = queue.EnqueueTransfer([folder, video], dst, isMove: false);
-                await finished.Task.WaitAsync(TimeSpan.FromSeconds(15));
-                Assert.Empty(job.Errors);
-                Assert.Equal(JobStatus.Completed, job.Status);
-                Assert.Equal(2, job.ProcessedFiles);
-            }
-            else
-            {
-                var result = await new FileOperationService(logger).TransferItemsAsync([folder, video], dst, false, Resolve);
-                Assert.Empty(result.Errors);
-                Assert.Equal(2, result.SucceededCount);
-            }
+            using var queue = new FileOperationQueue(logger) { ConflictResolver = Resolve };
+            var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            queue.OnJobFinishedRefresh = _ => { finished.TrySetResult(); return Task.CompletedTask; };
+            var job = queue.EnqueueTransfer([folder, video], dst, isMove: false);
+            await finished.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            Assert.Empty(job.Errors);
+            Assert.Equal(JobStatus.Completed, job.Status);
+            Assert.Equal(2, job.ProcessedFiles);
             Assert.Equal("new folder contents", File.ReadAllText(Path.Combine(dst, "scene", "data.txt")));
             Assert.Equal("new video contents", File.ReadAllText(target));
-            Assert.Empty(Directory.GetFiles(dst, "*.orbit_part_*", SearchOption.AllDirectories));
+            Assert.Empty(Directory.GetFiles(dst, "*.orbit_part", SearchOption.AllDirectories));
         }
         finally
         {
@@ -134,10 +110,8 @@ public sealed class TransferReplacementTests : IDisposable
         }
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task CopyReplace_PreservesOldVideoAndReportsPersistentLock(bool queued)
+    [Fact]
+    public async Task CopyReplace_PreservesOldVideoAndReportsPersistentLock()
     {
         string src = Path.Combine(_root, "src");
         string dst = Path.Combine(_root, "dst");
@@ -151,33 +125,22 @@ public sealed class TransferReplacementTests : IDisposable
         var logger = new StructuredLogger(new AppPathsService(Path.Combine(_root, "app")));
         Task<ConflictDecision> Resolve(FileConflictContext _) =>
             Task.FromResult(new ConflictDecision(ConflictResolution.Overwrite, true));
-        if (queued)
-        {
-            using var queue = new FileOperationQueue(logger) { ConflictResolver = Resolve };
-            var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            queue.OnJobFinishedRefresh = _ => { finished.TrySetResult(); return Task.CompletedTask; };
-            var job = queue.EnqueueTransfer([source], dst, isMove: false);
-            await finished.Task.WaitAsync(TimeSpan.FromSeconds(15));
-            Assert.Equal(JobStatus.CompletedWithErrors, job.Status);
-            Assert.Equal(0, job.ProcessedFiles);
-            Assert.Contains(target, job.ErrorDetails);
-            Assert.Contains("existing destination file was kept", job.ErrorDetails);
-        }
-        else
-        {
-            var result = await new FileOperationService(logger).TransferItemsAsync([source], dst, false, Resolve);
-            Assert.Equal(0, result.SucceededCount);
-            Assert.Contains(target, Assert.Single(result.Errors));
-        }
+        using var queue = new FileOperationQueue(logger) { ConflictResolver = Resolve };
+        var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        queue.OnJobFinishedRefresh = _ => { finished.TrySetResult(); return Task.CompletedTask; };
+        var job = queue.EnqueueTransfer([source], dst, isMove: false);
+        await finished.Task.WaitAsync(TimeSpan.FromSeconds(15));
+        Assert.Equal(JobStatus.CompletedWithErrors, job.Status);
+        Assert.Equal(0, job.ProcessedFiles);
+        Assert.Contains(target, job.ErrorDetails);
+        Assert.Contains("existing destination file was kept", job.ErrorDetails);
         Assert.Equal("old video", File.ReadAllText(target));
         Assert.Equal("new video", File.ReadAllText(source));
-        Assert.Empty(Directory.GetFiles(dst, "*.orbit_part_*"));
+        Assert.Empty(Directory.GetFiles(dst, "*.orbit_part"));
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task CopyReplace_CanCancelWhileWaitingForVideoReader(bool queued)
+    [Fact]
+    public async Task CopyReplace_CanCancelWhileWaitingForVideoReader()
     {
         string src = Path.Combine(_root, "src");
         string dst = Path.Combine(_root, "dst");
@@ -191,29 +154,18 @@ public sealed class TransferReplacementTests : IDisposable
         var logger = new StructuredLogger(new AppPathsService(Path.Combine(_root, "app")));
         Task<ConflictDecision> Resolve(FileConflictContext _) =>
             Task.FromResult(new ConflictDecision(ConflictResolution.Overwrite, true));
-        if (queued)
-        {
-            using var queue = new FileOperationQueue(logger) { ConflictResolver = Resolve };
-            var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            queue.OnJobFinishedRefresh = _ => { finished.TrySetResult(); return Task.CompletedTask; };
-            var job = queue.EnqueueTransfer([source], dst, isMove: false);
-            await Task.Delay(300);
-            job.Cancel();
-            await finished.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            Assert.Equal(JobStatus.Cancelled, job.Status);
-            Assert.Equal(0, job.ProcessedFiles);
-        }
-        else
-        {
-            using var cts = new CancellationTokenSource(300);
-            var result = await new FileOperationService(logger).TransferItemsAsync([source], dst, false, Resolve,
-                cancellationToken: cts.Token);
-            Assert.True(result.IsCancelled);
-            Assert.Equal(0, result.SucceededCount);
-        }
+        using var queue = new FileOperationQueue(logger) { ConflictResolver = Resolve };
+        var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        queue.OnJobFinishedRefresh = _ => { finished.TrySetResult(); return Task.CompletedTask; };
+        var job = queue.EnqueueTransfer([source], dst, isMove: false);
+        await Task.Delay(300);
+        job.Cancel();
+        await finished.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(JobStatus.Cancelled, job.Status);
+        Assert.Equal(0, job.ProcessedFiles);
         Assert.Equal("old video", File.ReadAllText(target));
         Assert.Equal("new video", File.ReadAllText(source));
-        Assert.Empty(Directory.GetFiles(dst, "*.orbit_part_*"));
+        Assert.Empty(Directory.GetFiles(dst, "*.orbit_part"));
     }
 
     public void Dispose()

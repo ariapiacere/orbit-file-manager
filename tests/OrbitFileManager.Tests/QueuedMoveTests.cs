@@ -78,7 +78,7 @@ public sealed class QueuedMoveTests : IDisposable
         Assert.Equal("keep", File.ReadAllText(Path.Combine(dst, "scene", "only-here.txt")));
         Assert.Equal(OldStamp, File.GetCreationTimeUtc(Path.Combine(dst, "scene", "notes.txt")));
         Assert.Equal(OldStamp, Directory.GetCreationTimeUtc(Path.Combine(dst, "scene", "shots", "new"))); // renamed whole
-        Assert.Empty(Directory.GetFiles(dst, "*.orbit_part_*", SearchOption.AllDirectories));
+        Assert.Empty(Directory.GetFiles(dst, "*.orbit_part", SearchOption.AllDirectories));
     }
 
     [Fact]
@@ -231,15 +231,15 @@ public sealed class QueuedMoveTests : IDisposable
             var running = queue.EnqueueTransfer([source], dst, isMove: false);
             var queued = queue.EnqueueTransfer([waiting], dst, isMove: false);
             var deadline = DateTime.UtcNow.AddSeconds(10);
-            while (Directory.GetFiles(dst, "*.orbit_part_*").Length == 0 && DateTime.UtcNow < deadline)
+            while (Directory.GetFiles(dst, "*.orbit_part").Length == 0 && DateTime.UtcNow < deadline)
                 await Task.Delay(20);
-            Assert.NotEmpty(Directory.GetFiles(dst, "*.orbit_part_*"));
+            Assert.NotEmpty(Directory.GetFiles(dst, "*.orbit_part"));
 
             await queue.CancelAllAsync(TimeSpan.FromSeconds(5));
 
             Assert.True(running.Finished.IsCompleted);
             Assert.Equal(JobStatus.Cancelled, running.Status);
-            Assert.Empty(Directory.GetFiles(dst, "*.orbit_part_*"));
+            Assert.Empty(Directory.GetFiles(dst, "*.orbit_part"));
             Assert.Equal("old video", File.ReadAllText(target));
             await queued.Finished.WaitAsync(TimeSpan.FromSeconds(5));
             Assert.Equal(JobStatus.Cancelled, queued.Status);

@@ -40,26 +40,22 @@ public sealed class FileOperationServiceTests : IDisposable
     }
 
     [Fact]
-    public async Task TransferItems_PreventsSelfSubfolderCopy()
+    public async Task Transfer_PreventsSelfSubfolderCopy()
     {
         string parent = Path.Combine(_tempRoot, "Project");
         string child = Path.Combine(parent, "Subfolder");
         Directory.CreateDirectory(child);
         File.WriteAllText(Path.Combine(parent, "readme.md"), "hello");
 
-        var result = await _service.TransferItemsAsync(
-            [parent],
-            child,
-            isMove: false,
-            conflictPrompt: null);
+        var job = await QueueRunner.RunAsync(_tempRoot, [parent], child, move: false);
 
-        Assert.Equal(0, result.SucceededCount);
-        Assert.Single(result.Errors);
-        Assert.Contains("into itself", result.Errors[0], StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(JobStatus.CompletedWithErrors, job.Status);
+        Assert.Empty(job.CreatedPaths);
+        Assert.Contains("into itself", Assert.Single(job.Errors), StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
-    public async Task TransferItems_ConflictKeepBothAndOverwriteAndSkip_BehaveSafely()
+    public async Task Transfer_ConflictKeepBothAndOverwriteAndSkip_BehaveSafely()
     {
         string srcDir = Path.Combine(_tempRoot, "Src");
         string dstDir = Path.Combine(_tempRoot, "Dst");
@@ -72,40 +68,31 @@ public sealed class FileOperationServiceTests : IDisposable
         File.WriteAllText(dstFile, "ORIGINAL_CONTENT");
 
         // 1. Skip preserves original destination
-        var skipResult = await _service.TransferItemsAsync(
-            [srcFile],
-            dstDir,
-            isMove: false,
-            conflictPrompt: _ => Task.FromResult(new ConflictDecision(ConflictResolution.Skip, false)));
+        var skip = await QueueRunner.RunAsync(_tempRoot, [srcFile], dstDir, move: false,
+            _ => new ConflictDecision(ConflictResolution.Skip, false));
 
-        Assert.Equal(0, skipResult.SucceededCount);
-        Assert.Equal(1, skipResult.SkippedCount);
+        Assert.Empty(skip.CreatedPaths);
+        Assert.Contains("(skipped)", skip.ItemsToolTip);
         Assert.Equal("ORIGINAL_CONTENT", File.ReadAllText(dstFile));
 
         // 2. KeepBoth creates data (2).json while preserving original
-        var keepBothResult = await _service.TransferItemsAsync(
-            [srcFile],
-            dstDir,
-            isMove: false,
-            conflictPrompt: _ => Task.FromResult(new ConflictDecision(ConflictResolution.KeepBoth, false)));
+        var keepBoth = await QueueRunner.RunAsync(_tempRoot, [srcFile], dstDir, move: false,
+            _ => new ConflictDecision(ConflictResolution.KeepBoth, false));
 
-        Assert.Equal(1, keepBothResult.SucceededCount);
+        Assert.Equal([Path.Combine(dstDir, "data (2).json")], keepBoth.CreatedPaths);
         Assert.Equal("ORIGINAL_CONTENT", File.ReadAllText(dstFile));
         Assert.Equal("NEW_CONTENT", File.ReadAllText(Path.Combine(dstDir, "data (2).json")));
 
         // 3. Overwrite safely replaces destination
-        var overwriteResult = await _service.TransferItemsAsync(
-            [srcFile],
-            dstDir,
-            isMove: false,
-            conflictPrompt: _ => Task.FromResult(new ConflictDecision(ConflictResolution.Overwrite, false)));
+        var overwrite = await QueueRunner.RunAsync(_tempRoot, [srcFile], dstDir, move: false,
+            _ => new ConflictDecision(ConflictResolution.Overwrite, false));
 
-        Assert.Equal(1, overwriteResult.SucceededCount);
+        Assert.Equal([dstFile], overwrite.CreatedPaths);
         Assert.Equal("NEW_CONTENT", File.ReadAllText(dstFile));
     }
 
     [Fact]
-    public async Task TransferItems_Cancellation_DoesNotLeavePartialTempFiles()
+    public async Task Transfer_CancelledBeforeStart_LeavesNothingBehind()
     {
         string srcDir = Path.Combine(_tempRoot, "CancelSrc");
         string dstDir = Path.Combine(_tempRoot, "CancelDst");
@@ -115,18 +102,27 @@ public sealed class FileOperationServiceTests : IDisposable
         string srcFile = Path.Combine(srcDir, "payload.bin");
         File.WriteAllBytes(srcFile, new byte[256 * 1024]);
 
-        using var cts = new CancellationTokenSource();
-        cts.Cancel();
+        // The first job waits at its conflict prompt, so the second is still waiting in the queue when it is cancelled.
+        string blocker = Path.Combine(srcDir, "blocker.txt");
+        File.WriteAllText(blocker, "new");
+        File.WriteAllText(Path.Combine(dstDir, "blocker.txt"), "old");
+        var prompt = new TaskCompletionSource<ConflictDecision>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var asked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var queue = new FileOperationQueue(new StructuredLogger(new AppPathsService(Path.Combine(_tempRoot, "_app"))))
+        {
+            ConflictResolver = _ => { asked.TrySetResult(); return prompt.Task; }
+        };
+        var first = queue.EnqueueTransfer([blocker], dstDir, isMove: false);
+        var second = queue.EnqueueTransfer([srcFile], dstDir, isMove: false);
+        await asked.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        second.Cancel();
+        prompt.SetResult(new ConflictDecision(ConflictResolution.Skip, false));
+        await second.Finished.WaitAsync(TimeSpan.FromSeconds(10));
 
-        var result = await _service.TransferItemsAsync(
-            [srcFile],
-            dstDir,
-            isMove: false,
-            conflictPrompt: null,
-            cancellationToken: cts.Token);
-
-        Assert.True(result.IsCancelled);
-        Assert.Empty(Directory.GetFiles(dstDir));
+        Assert.Equal(JobStatus.Completed, first.Status);
+        Assert.Equal(JobStatus.Cancelled, second.Status);
+        Assert.Equal("Cancelled before start", second.SummaryText);
+        Assert.Equal(["blocker.txt"], Directory.GetFiles(dstDir).Select(Path.GetFileName));
     }
 
     [Fact]
