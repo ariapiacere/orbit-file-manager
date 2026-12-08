@@ -46,8 +46,11 @@ public partial class MainViewModel : ObservableObject, IDisposable
     private HashSet<string>? _activeCutPaths;
     private CancellationTokenSource? _previewCts;
     private CancellationTokenSource? _operationCts;
-    private CancellationTokenSource? _searchCts;
     private CancellationTokenSource? _thumbnailsCts;
+
+    /// <summary>Searches running now, one per search tab (UI thread only).</summary>
+    private readonly List<SearchSession> _searches = [];
+    private readonly IUiDispatcher _ui = WpfUiDispatcher.ForCurrentApp();
     private BrowserTabViewModel? _thumbnailsTab;
     private BrowserTabViewModel? _subscribedActiveTab;
     private bool _isSyncingNavigation;
@@ -187,6 +190,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty]
     private string _statusMessage = "Ready";
 
+    /// <summary>True while a delete runs (shows Cancel in the status bar). Searches run in their tabs and do not set it.</summary>
     [ObservableProperty]
     private bool _isOperationBusy;
 
@@ -467,6 +471,12 @@ public partial class MainViewModel : ObservableObject, IDisposable
     {
         _metadataService.DecorateItems(tab.GetAllLoadedItems());
         tab.MarkCutItems(_activeCutPaths);
+        AfterTabItemsChanged(tab);
+    }
+
+    /// <summary>Thumbnails and the pane comparison, once a tab's items are decorated.</summary>
+    private void AfterTabItemsChanged(BrowserTabViewModel tab)
+    {
         TabThumbnailsLoader?.Invoke(tab);
 
         if (IsComparingPanes && (ReferenceEquals(tab, LeftPane.ActiveTab) || ReferenceEquals(tab, RightPane.ActiveTab)))
@@ -1099,63 +1109,74 @@ public partial class MainViewModel : ObservableObject, IDisposable
         if (req is null)
             return;
 
-        var cts = CancellationHelper.Replace(ref _searchCts);
-
         var searchTab = ActivePane.CreateTabInstance();
         string queryTitle = string.IsNullOrWhiteSpace(req.QueryText) ? "All Items" : req.QueryText;
         searchTab.InitializeAsSearchTab(queryTitle, req.RootLocations[0]);
         ActivePane.Tabs.Add(searchTab);
         ActivePane.ActiveTab = searchTab;
 
-        IsOperationBusy = true;
+        // Not awaited: the search lives in its tab, so the command (and Delete, other searches) are free at once.
+        _ = RunSearchAsync(searchTab, req, queryTitle);
+    }
+
+    /// <summary>Runs a search into its tab until it completes, is stopped, or the tab closes or opens a folder.</summary>
+    private async Task RunSearchAsync(BrowserTabViewModel searchTab, SearchRequest req, string queryTitle)
+    {
+        var session = new SearchSession(
+            searchTab,
+            req,
+            _searchService.ExecuteSearchAsync,
+            _ui,
+            prepareOffUi: batch => _metadataService.DecorateItems(batch),
+            prepareOnUi: MarkCutItems);
+        session.ResultsShown += OnSearchResultsShown;
+        _searches.Add(session);
         StatusMessage = $"Searching for '{queryTitle}'...";
 
         try
         {
-            var (matched, err) = await _searchService.ExecuteSearchAsync(
-                req,
-                batch =>
-                {
-                    if (Application.Current?.Dispatcher is { } disp)
-                    {
-                        disp.Invoke(() =>
-                        {
-                            _metadataService.DecorateItems(batch);
-                            searchTab.AppendSearchResultsBatch(batch);
-                            StatusMessage = $"Searching... {searchTab.TotalItemCount:N0} match(es) found";
-                        });
-                    }
-                    else
-                    {
-                        searchTab.AppendSearchResultsBatch(batch);
-                    }
-                },
-                cts.Token);
+            SearchOutcome outcome = await session.RunAsync();
+            switch (outcome.End)
+            {
+                case SearchEnd.Completed:
+                    StatusMessage = $"Search complete — {outcome.Found:N0} match(es) for '{queryTitle}'.";
+                    break;
+                case SearchEnd.Stopped:
+                    StatusMessage = $"Search stopped ({outcome.Found:N0} match(es) kept).";
+                    break;
+                case SearchEnd.Abandoned:
+                    // Its tab was closed or went to a folder; only replace this search's own progress message.
+                    if (StatusMessage.StartsWith("Searching", StringComparison.Ordinal))
+                        StatusMessage = $"Search for '{queryTitle}' stopped.";
+                    return;
+                case SearchEnd.Failed:
+                    StatusMessage = $"Search error: {outcome.Error}";
+                    _dialogService.ShowError("Search Error", outcome.Error ?? "The search failed.");
+                    break;
+            }
 
-            if (err is not null)
-            {
-                _dialogService.ShowError("Search Error", err);
-                StatusMessage = $"Search error: {err}";
-            }
-            else
-            {
-                StatusMessage = $"Search complete — {matched:N0} match(es) for '{queryTitle}'.";
-            }
-        }
-        catch (OperationCanceledException)
-        {
-            StatusMessage = $"Search stopped ({searchTab.TotalItemCount:N0} match(es) kept).";
-        }
-        catch (Exception ex)
-        {
-            _dialogService.ShowError("Search Aborted", ex.Message);
-            StatusMessage = $"Search aborted: {ex.Message}";
+            AfterTabItemsChanged(searchTab);
         }
         finally
         {
-            CancellationHelper.Release(ref _searchCts, cts);
-            IsOperationBusy = false;
+            session.ResultsShown -= OnSearchResultsShown;
+            _searches.Remove(session);
         }
+    }
+
+    private void OnSearchResultsShown(SearchSession session)
+    {
+        // A running delete reports its own progress; the search tab shows its count either way.
+        if (!_deleteRunning && ReferenceEquals(session.Tab, ActiveTab))
+            StatusMessage = $"Searching... {session.Tab.TotalItemCount:N0} match(es) found";
+    }
+
+    private void MarkCutItems(IReadOnlyList<FileEntryItem> items)
+    {
+        if (_activeCutPaths is not { } cut)
+            return;
+        foreach (var item in items)
+            item.IsCutPending = cut.Contains(item.FullPath);
     }
 
     private void TriggerThumbnailLoadForTab(BrowserTabViewModel tab)
@@ -1704,8 +1725,14 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
     private async Task ExecuteDeleteAsync(bool permanent)
     {
-        if (ActiveTab is null || ActiveTab.SelectedItems.Count == 0 || IsOperationBusy)
+        if (ActiveTab is null || ActiveTab.SelectedItems.Count == 0)
             return;
+
+        if (IsOperationBusy)
+        {
+            StatusMessage = "A delete is still running. Wait for it to finish, or press Cancel.";
+            return;
+        }
 
         var selected = ActiveTab.SelectedItems.ToList();
         bool isNetworkPath = selected.Any(s => s.FullPath.StartsWith(@"\\", StringComparison.Ordinal));
@@ -1823,11 +1850,11 @@ public partial class MainViewModel : ObservableObject, IDisposable
     /// <summary>Cancels every copy and move and waits briefly for the current one to remove its half-written file.</summary>
     public Task StopTransfersAsync() => _operationQueue.CancelAllAsync(TimeSpan.FromSeconds(3));
 
+    /// <summary>Cancels the running delete. Searches are stopped from their own tab (Stop search).</summary>
     [RelayCommand]
     public void CancelActiveOperation()
     {
         CancellationHelper.SafeCancel(_operationCts);
-        CancellationHelper.SafeCancel(_searchCts);
     }
 
     [RelayCommand]
@@ -2529,7 +2556,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
         _sessionAutoSaver = null;
         CancellationHelper.CancelAndClear(ref _previewCts);
         CancellationHelper.CancelAndClear(ref _operationCts);
-        CancellationHelper.CancelAndClear(ref _searchCts);
+        foreach (var search in _searches.ToList())
+            search.Stop();
         CancellationHelper.CancelAndClear(ref _thumbnailsCts);
 
         LeftPane.Dispose();

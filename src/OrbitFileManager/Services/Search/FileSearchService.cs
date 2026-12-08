@@ -2,6 +2,7 @@ using OrbitFileManager.Models;
 using OrbitFileManager.Services.FileSystem;
 using OrbitFileManager.Services.Settings;
 using OrbitFileManager.Utilities;
+using System.Diagnostics;
 using System.IO;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -97,7 +98,7 @@ public sealed class FileSearchService
                 return (0, parseError ?? "Invalid search query.");
 
             DateTime utcNow = DateTime.UtcNow;
-            var batch = new List<FileEntryItem>(64);
+            var batch = new MatchBatcher(onBatchReady);
             int totalMatched = 0;
             var visitedDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -116,16 +117,10 @@ public sealed class FileSearchService
                     visitedDirs,
                     batch,
                     ref totalMatched,
-                    onBatchReady,
                     cancellationToken);
             }
 
-            if (batch.Count > 0)
-            {
-                onBatchReady(batch.ToList());
-                batch.Clear();
-            }
-
+            batch.HandOver();
             return (totalMatched, null);
         }, cancellationToken);
     }
@@ -136,9 +131,8 @@ public sealed class FileSearchService
         SearchNode ast,
         DateTime utcNow,
         HashSet<string> visitedDirs,
-        List<FileEntryItem> batch,
+        MatchBatcher batch,
         ref int totalMatched,
-        Action<IReadOnlyList<FileEntryItem>> onBatchReady,
         CancellationToken ct)
     {
         var dirQueue = new Queue<string>();
@@ -184,6 +178,7 @@ public sealed class FileSearchService
             foreach (FileSystemInfo fsi in children)
             {
                 ct.ThrowIfCancellationRequested();
+                batch.HandOverIfWaiting();
 
                 FileAttributes attrs;
                 try { attrs = fsi.Attributes; } catch { continue; }
@@ -251,13 +246,47 @@ public sealed class FileSearchService
                     });
 
                     totalMatched++;
-                    if (batch.Count >= 50)
-                    {
-                        onBatchReady(batch.ToList());
-                        batch.Clear();
-                    }
                 }
             }
+
+            batch.HandOverIfWaiting();
+        }
+    }
+
+    /// <summary>
+    /// Collects matches and hands them over every <see cref="Size"/> matches, or sooner once the oldest has waited
+    /// <see cref="MaxWait"/>, so a search that finds little still shows its first matches while it goes on.
+    /// </summary>
+    private sealed class MatchBatcher(Action<IReadOnlyList<FileEntryItem>> onBatchReady)
+    {
+        public const int Size = 50;
+        public static readonly TimeSpan MaxWait = TimeSpan.FromMilliseconds(150);
+
+        private List<FileEntryItem> _items = new(Size);
+        private long _oldest;
+
+        public void Add(FileEntryItem item)
+        {
+            if (_items.Count == 0)
+                _oldest = Stopwatch.GetTimestamp();
+            _items.Add(item);
+            if (_items.Count >= Size)
+                HandOver();
+        }
+
+        public void HandOverIfWaiting()
+        {
+            if (_items.Count > 0 && Stopwatch.GetElapsedTime(_oldest) >= MaxWait)
+                HandOver();
+        }
+
+        public void HandOver()
+        {
+            if (_items.Count == 0)
+                return;
+            var ready = _items;
+            _items = new List<FileEntryItem>(Size);
+            onBatchReady(ready);
         }
     }
 

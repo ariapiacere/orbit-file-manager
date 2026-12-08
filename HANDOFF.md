@@ -1,5 +1,72 @@
 # Engineering Handoff — Orbit File Manager (For Claude)
 
+## 2026-12-08 (late night) — Each search tab runs its own search; Delete works during a search; search no longer freezes the window
+
+Item 5 of the improvement plan, plus the search-session slice of item 10. 1.3.0 is released; this is not.
+
+**What was wrong** (all confirmed in code and in the harness, 1.3.0):
+- Search set the shared `IsOperationBusy` for its whole run; `ExecuteDeleteAsync` silently returned while it was set,
+  so Delete did nothing during a search. The status-bar Cancel stopped search and delete alike.
+- Every batch of 50 matches went to the UI thread with a blocking `Dispatcher.Invoke` (Send priority, ahead of
+  input), and `AppendSearchResultsBatch` then called `_onItemsLoaded` → `DecorateItems` (a `NormalizePath` per item
+  when tags exist), cut marks and a thumbnail restart over **every match so far**: quadratic. A `*` search over
+  50,100 files took 9.4–9.8 s with the window stuck for 4.7–9.9 s at a time.
+- Closing a search tab only disposed it; the search ran on. Opening a folder in a search tab (double-click a folder
+  in the results) left the search appending matches into the folder listing.
+
+**Design** (`ViewModels/SearchSession.cs`, `Utilities/UiDispatcher.cs`).
+- `SearchSession`: one search filling one tab, with its own `CancellationTokenSource`. It takes the search as a
+  delegate (`Runner`, = `FileSearchService.ExecuteSearchAsync` in the app) and an `IUiDispatcher` (`WpfUiDispatcher`
+  at Background priority in the app; `InlineUiDispatcher`, a locked inline runner, in tests), so it is testable
+  without WPF. `RunAsync` never throws; it returns `SearchOutcome(End, Found, Error)` with `End` = Completed,
+  Stopped (results kept), Abandoned (tab closed or opened a folder) or Failed.
+- Worker side (`OnBatch`): `prepareOffUi` tags the new batch (`DecorateItems`, thread-safe), then the batch waits in
+  `_pending`. A flush is posted at once if the last one was ≥150 ms ago, else after the rest of the 150 ms.
+- UI side (`ShowWaiting`): cut-marks (`prepareOnUi`) and appends at most `MaxRowsPerStep` = 2,000 rows per
+  dispatcher operation and posts the rest as a further step, so input runs in between. Rows go in one by one
+  (`BrowserTabViewModel.AppendSearchResults`): a single Reset would rebuild the list and drop the focused row,
+  and WPF's collection view refuses range adds. Nothing is shown once the tab no longer shows this search.
+- End: the rest is shown, then (one UI operation) the outcome is read and the tab let go. Thumbnails and the pane
+  comparison run once at the end (`AfterTabItemsChanged`); a search tab in Thumbnails view gets its thumbnails
+  when the search ends (before: restarted after every 50 matches).
+- `BrowserTabViewModel`: `IsSearching`, `ActiveSearch`, `StopSearchCommand`. `Dispose` and `NavigateAsync` call
+  `AbandonSearch` (stop, show nothing more).
+- `MainViewModel`: `OpenAdvancedSearchAsync` no longer awaits the search (`RunSearchAsync`, fire and forget), so the
+  toolbar button is free at once and several searches can run, one per tab (a new search used to cancel the
+  previous one). `_searches` lists the running ones (stopped on Dispose). `IsOperationBusy` is now Delete only;
+  Cancel cancels the delete; a second Delete while one runs says so instead of doing nothing silently.
+- `FileSearchService`: `MatchBatcher` hands matches over every 50, or sooner once the oldest has waited 150 ms, so
+  a search that finds little shows its first matches while it goes on (before: only after 50 matches or the end).
+- UI: a spinning arc on the search tab (a button: click to stop; the animation is a `DataTrigger` in the tab
+  template targeting the named `RotateTransform` — in a `Path.Style` it threw "Cannot animate … immutable object",
+  as template freezables are frozen) and **Stop search** in the status bar for the active tab.
+
+Measured in the real app (harness `search`, 50,100 files in 100 folders, 100 tagged, Details view):
+
+| | 1.3.0 | Now |
+|---|---|---|
+| `*` search, Search → complete | 9.4–9.8 s | 0.26–0.54 s |
+| longest UI stall during it | 4.7–9.9 s | 86 ms warm; 160–220 ms in a fresh process (first new tab's layout; a plain new tab on 1,500 files: 119 ms first, 69 ms after) |
+| Delete during a search | does nothing | works (81–86 ms) |
+| close a searching tab | search runs on | search ends in 9 ms |
+| first of 440 `*.ini` matches over `C:\Windows` | after 50 matches or the end | 0.18 s into a 4–5 s search |
+
+Tests: `SearchSessionTests` (7): 20,000 matches shown once and prepared once each (before ~4 million), in ≤40
+flushes; closing the tab cancels at once and nothing more is shown; Stop keeps everything found, including matches
+not shown yet; opening a folder in the search tab stops the search and lists only the folder; two search tabs stop
+independently; invalid query and thrown error end as Failed; a real `FileSearchService` search through the session.
+224 pass. Harness: new mode `search` (tree `%TEMP%\orbit-big\search100x500`, built once; the running-search checks
+use `*.ini` over `C:\Windows` because the 50k search now ends too fast to act during it).
+
+Not done: the other item-10 slice, a file-commands coordinator (paste, delete, rename, targeted refresh) behind an
+interface with tests; MainViewModel is still not constructible in unit tests. Folder loads still decorate on the
+UI thread with `NormalizePath` per item (the `~` cost noted below); search now decorates off the UI thread.
+
+Regression (`runall.sh`, now starting with `search`): search 8, copyperf 25, movewatched 4, movefallback 9,
+closeprompt 7, queuebar 9, clipboard 9, newfolder 11, targetrefresh 5, renamewatched 10, tagfollow 12,
+renamejump 27, drives 11, fitcolumns 26, favdock 8, viewswitch 11, tiles 23, listkeys 11, offline 6 — all pass
+(in this run the 50k search took 244 ms, longest stall 90 ms; offline's view switch 156 ms, limit 300).
+
 ## 2026-12-08 (night) — One copy engine; copies keep attributes, dates and the download mark; long names copy
 
 Items 10 (first half) and 7 of the improvement plan. 1.2.13 is released; this is not.

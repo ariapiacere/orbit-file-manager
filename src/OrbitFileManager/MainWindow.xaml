@@ -1078,7 +1078,16 @@
                             Padding="6,1"
                             Margin="8,0,0,0"
                             Command="{Binding CancelActiveOperationCommand}"
+                            ToolTip="Cancel the delete"
                             Visibility="{Binding IsOperationBusy, Converter={StaticResource BoolToVis}}" />
+                    <Button Content="Stop search"
+                            Style="{StaticResource ToolbarButtonStyle}"
+                            Foreground="{DynamicResource DangerBrush}"
+                            Padding="6,1"
+                            Margin="8,0,0,0"
+                            Command="{Binding ActiveTab.StopSearchCommand}"
+                            ToolTip="Stop this tab's search; the matches found so far stay"
+                            Visibility="{Binding ActiveTab.IsSearching, Converter={StaticResource BoolToVis}, FallbackValue=Collapsed}" />
                 </StackPanel>
             </DockPanel>
         </Border>

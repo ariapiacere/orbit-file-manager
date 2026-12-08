@@ -1,4 +1,5 @@
 using CommunityToolkit.Mvvm.ComponentModel;
+using CommunityToolkit.Mvvm.Input;
 using OrbitFileManager.Models;
 using OrbitFileManager.Services.FileSystem;
 using OrbitFileManager.Services.Settings;
@@ -68,6 +69,11 @@ public partial class BrowserTabViewModel : ObservableObject, IDisposable
 
     [ObservableProperty]
     private bool _isSearchTab;
+
+    /// <summary>True while a search is filling this tab (the tab shows a spinner; Stop search ends it).</summary>
+    [ObservableProperty]
+    [NotifyCanExecuteChangedFor(nameof(StopSearchCommand))]
+    private bool _isSearching;
 
     [ObservableProperty]
     private string _currentPath = string.Empty;
@@ -242,7 +248,43 @@ public partial class BrowserTabViewModel : ObservableObject, IDisposable
         FolderNavigated?.Invoke(false);
     }
 
-    public void AppendSearchResultsBatch(IReadOnlyList<FileEntryItem> batch)
+    /// <summary>The search filling this tab, while it runs.</summary>
+    public SearchSession? ActiveSearch { get; private set; }
+
+    internal void AttachSearch(SearchSession session)
+    {
+        AbandonSearch();
+        ActiveSearch = session;
+        IsSearching = true;
+    }
+
+    internal void DetachSearch(SearchSession session)
+    {
+        if (!ReferenceEquals(ActiveSearch, session))
+            return;
+        ActiveSearch = null;
+        IsSearching = false;
+    }
+
+    /// <summary>Stops the search filling this tab; what it found so far stays.</summary>
+    [RelayCommand(CanExecute = nameof(IsSearching))]
+    public void StopSearch() => ActiveSearch?.Stop();
+
+    /// <summary>The tab closes or opens a folder: stop its search and show nothing more from it.</summary>
+    private void AbandonSearch()
+    {
+        if (ActiveSearch is not { } session)
+            return;
+        ActiveSearch = null;
+        IsSearching = false;
+        session.Stop();
+    }
+
+    /// <summary>
+    /// Adds a batch of search matches. Only the new matches are filtered and added; rows go in one by one (a single
+    /// reset would rebuild the list and drop the focused row while someone works in it).
+    /// </summary>
+    public void AppendSearchResults(IReadOnlyList<FileEntryItem> batch)
     {
         if (batch.Count == 0)
             return;
@@ -263,7 +305,6 @@ public partial class BrowserTabViewModel : ObservableObject, IDisposable
 
         DisplayedItemCount = DisplayedItems.Count;
         OnPropertyChanged(nameof(ItemCountSummary));
-        _onItemsLoaded?.Invoke(this);
     }
 
     public Task<bool> NavigateAsync(string targetPath, bool recordHistory = true, string? selectPathAfterLoad = null) =>
@@ -276,6 +317,7 @@ public partial class BrowserTabViewModel : ObservableObject, IDisposable
         if (string.IsNullOrWhiteSpace(normalized))
             return false;
 
+        AbandonSearch();
         IsSearchTab = false;
         string? previousPath = string.IsNullOrEmpty(CurrentPath) ? null : CurrentPath;
         bool isSamePath = previousPath is not null && PathValidator.PathsEqual(previousPath, normalized);
@@ -1215,6 +1257,7 @@ public partial class BrowserTabViewModel : ObservableObject, IDisposable
             return;
 
         _disposed = true;
+        AbandonSearch();
         _quickFilterTimer?.Stop();
         DetachWatcher();
         CancellationHelper.CancelAndClear(ref _loadCts);

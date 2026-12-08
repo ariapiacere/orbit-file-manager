@@ -13,7 +13,7 @@
   - `FileOperationQueue` & `FileCopier`: every copy and move goes through one background channel worker queue with byte-level progress, transfer speed, ETA, Pause/Resume (`ManualResetEventSlim`), Cancel, conflict resolution (`Skip`, `Overwrite`, `Keep Both` + *Apply to All*), same-drive moves by rename, and staged copies: `CopyFileEx` into a `.{guid}.orbit_part` file (all data streams, so the downloaded-from-the-internet mark stays; attributes, created and modified dates; names up to the 255-character limit), flushed to disk, then renamed into place. Copied folders keep their attributes and dates.
   - `FileOperationService`: create, rename, delete (symlink/junction non-recursive deletion safeguards, Windows Recycle Bin support) and the Explorer clipboard.
   - `BatchRenameService`: Two-column live preview, prefix/suffix/base override, text/Regex replace (with regex timeout protection), capitalization, sequential numbering, character removal, collision & reserved Windows device name validation, atomic two-phase execution, and verified Undo (`Ctrl+Z`).
-  - `SearchQueryParser` & `FileSearchService`: Boolean AST parser (`AND`, `OR`, `NOT`, parentheses) with streaming incremental results into dedicated search tabs, regex backtracking timeouts, and saved JSON presets.
+  - `SearchQueryParser` & `FileSearchService`: Boolean AST parser (`AND`, `OR`, `NOT`, parentheses) with streaming incremental results into dedicated search tabs, regex backtracking timeouts, and saved JSON presets. Each search tab runs its own `SearchSession` (spinner on the tab; **Stop search** keeps what was found; closing the tab or opening a folder in it stops the search). Matches reach the window in batches at most every 150 ms, without blocking it, and Delete and other searches keep working meanwhile.
   - `PreviewService` & `ThumbnailService`: `IShellItemImageFactory` shell thumbnails with bounded LRU caching, zoomable/checkerboard image preview, non-locking 64 KB text/code preview, PDF header/page visual preview, Windows Property System (`IPropertyStore`) audio/video metadata, and binary PE/hex signature inspection.
   - `ChecksumService`, `DuplicateFinderService`, `FolderSizeAnalyzerService`, `ShortcutService`: Single-pass streaming MD5/SHA-1/SHA-256/SHA-512 calculator, 3-stage byte-exact duplicate finder, junction-safe recursive disk usage analyzer, and customizable shortcuts.
 
@@ -154,6 +154,8 @@ Use a disposable test folder (never test destructive operations on production da
    - Open a large directory in **Details** view; verify UI virtualization keeps scrolling smooth, `Ctrl+F` Quick Filter narrows items instantaneously, and switching to **Thumbnails** loads previews asynchronously in the background without freezing navigation.
 8. **Drag-and-Drop**:
    - Reorder tabs via drag-and-drop, drag folders onto the **Favorites** sidebar section to pin them, drag files between Left and Right panes (hold `Ctrl` to force Copy, `Shift` to force Move), and drag files between Orbit and Windows Explorer.
+9. **Advanced Search**:
+   - Search a large drive with `Ctrl+Shift+F`. While the tab's spinner turns, scroll the results, type in the Quick Filter, and delete a file in another tab: everything responds. **Stop search** (status bar, or the spinner on the tab) keeps the matches found so far; closing the tab stops the search at once.
 
 ---
 
