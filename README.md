@@ -8,6 +8,7 @@
 
 - **UI & Presentation**: Native WPF (`PerMonitorV2` high-DPI aware, virtualized `ListView` / `GridView` and a virtualizing wrap panel for the icon views, runtime Dark/Light `ResourceDictionary` switching, Win32 DWM dark titlebar integration).
 - **MVVM Layer**: `MainViewModel`, `BrowserPaneViewModel`, `BrowserTabViewModel`, and `FolderTreeNodeViewModel` powered by `CommunityToolkit.Mvvm`.
+- **Folder tree**: its own resizable area at the bottom of the sidebar (drag the bar above it; double-click resets; Mini mode hides it). Rows are virtualized, and folders are read off the UI thread, so expanding a folder with 25,000 subfolders shows them in a fraction of a second without freezing the window. Expand arrows are settled in the background (network folders all show one until expanded), and a folder that could not be read (offline share, drive not ready) keeps its arrow and is read again on the next expand. A folder opens when you click it or move to it with the arrow keys, including a second click on the folder already selected.
 - **Services Layer**:
   - `FileBrowserService` & `ShellIntegrationService`: Low-allocation `FileSystemEnumerable`, `FileSystemWatcher` external change tracking, `SHGetFileInfo` icons/types, `ShellExecuteEx` native Properties dialog, and Explorer `CF_HDROP` + `Preferred DropEffect` clipboard interop.
   - `FileOperationQueue` & `FileCopier`: every copy and move goes through one background channel worker queue with byte-level progress, transfer speed, ETA, Pause/Resume (`ManualResetEventSlim`), Cancel, conflict resolution (`Skip`, `Overwrite`, `Keep Both` + *Apply to All*), same-drive moves by rename, and staged copies: `CopyFileEx` into a `.{guid}.orbit_part` file (all data streams, so the downloaded-from-the-internet mark stays; attributes, created and modified dates; names up to the 255-character limit), flushed to disk, then renamed into place. Copied folders keep their attributes and dates.
@@ -152,6 +153,7 @@ Use a disposable test folder (never test destructive operations on production da
    - Create folders and files containing Thai, Japanese, emoji, and accented characters (`โปรเจกต์_テスト_🚀.txt`) nested >260 characters deep (enabled via `longPathAware` in `app.manifest`), then preview, batch-rename, and calculate SHA-256 checksums.
 7. **High-Density Folders (10,000–100,000 Items)**:
    - Open a large directory in **Details** view; verify UI virtualization keeps scrolling smooth, `Ctrl+F` Quick Filter narrows items instantaneously, and switching to **Thumbnails** loads previews asynchronously in the background without freezing navigation.
+   - In the sidebar's **Folder Tree**, expand `C:\Windows\WinSxS` (about 25,000 folders): it opens at once and scrolls smoothly to the end.
 8. **Drag-and-Drop**:
    - Reorder tabs via drag-and-drop, drag folders onto the **Favorites** sidebar section to pin them, drag files between Left and Right panes (hold `Ctrl` to force Copy, `Shift` to force Move), and drag files between Orbit and Windows Explorer.
 9. **Advanced Search**:

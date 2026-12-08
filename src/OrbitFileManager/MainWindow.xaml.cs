@@ -70,6 +70,7 @@ public partial class MainWindow : Window
     {
         await _viewModel.InitializeAsync();
         SyncColumnVisibility();
+        SyncSidebarLayout();
         SyncDualPaneLayout();
         ScheduleToolbarLabelFit();
     }
@@ -163,6 +164,10 @@ public partial class MainWindow : Window
             case nameof(MainViewModel.ShowSidebar):
             case nameof(MainViewModel.ShowPreviewPanel):
                 SyncColumnVisibility();
+                break;
+
+            case nameof(MainViewModel.MiniTreeMode):
+                SyncSidebarLayout();
                 break;
 
             case nameof(MainViewModel.IsDualPane):
@@ -341,12 +346,107 @@ public partial class MainWindow : Window
         }
     }
 
+    // ─── Folder tree ───────────────────────────────────────────────────────────
+
+    /// <summary>Share of the sidebar (below Favorites) the folder tree gets until the user drags the splitter.</summary>
+    private const double DefaultSidebarTreeShare = 0.5;
+
+    /// <summary>Sizes the lists / folder tree split from the saved share; Mini mode hides the tree and its splitter.</summary>
+    private void SyncSidebarLayout()
+    {
+        bool showTree = !_viewModel.MiniTreeMode;
+        double share = _settingsService.Current.SidebarTreeShare;
+
+        SidebarListsRow.Height = new GridLength(showTree ? 1 - share : 1, GridUnitType.Star);
+        SidebarListsRow.MinHeight = showTree ? 60 : 0;
+        SidebarTreeRow.Height = showTree ? new GridLength(share, GridUnitType.Star) : new GridLength(0);
+        SidebarTreeRow.MinHeight = showTree ? 90 : 0;
+        SidebarTreeSplitter.Visibility = showTree ? Visibility.Visible : Visibility.Collapsed;
+        FolderTreeSection.Visibility = showTree ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void SidebarTreeSplitter_DragCompleted(object sender, DragCompletedEventArgs e)
+    {
+        SidebarRoot.UpdateLayout();
+        double total = SidebarListsRow.ActualHeight + SidebarTreeRow.ActualHeight;
+        if (total <= 0)
+            return;
+
+        SaveSidebarTreeShare(SidebarTreeRow.ActualHeight / total);
+    }
+
+    private void SidebarTreeSplitter_MouseDoubleClick(object sender, MouseButtonEventArgs e)
+    {
+        SaveSidebarTreeShare(DefaultSidebarTreeShare);
+        e.Handled = true;
+    }
+
+    private void SaveSidebarTreeShare(double share)
+    {
+        _settingsService.Current.SidebarTreeShare = Math.Clamp(share, 0.15, 0.85);
+        _settingsService.Save();
+        SyncSidebarLayout();
+    }
+
+    // A folder opens when the user picks it (click, arrow keys), never because the tree changed its selection by
+    // itself: with virtualized rows, scrolling a selected folder out of view and back can re-select it.
+    private bool _treeSelectionByUser;
+
+    private void MarkTreeSelectionByUser()
+    {
+        _treeSelectionByUser = true;
+        // Cleared once this input event is fully handled; the selection change it causes happens inside it.
+        Dispatcher.BeginInvoke(() => _treeSelectionByUser = false, System.Windows.Threading.DispatcherPriority.Input);
+    }
+
+    private void FolderTree_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (e.OriginalSource is not DependencyObject source ||
+            FindVisualAncestor<ToggleButton>(source) is not null ||  // the expand arrow
+            FindVisualAncestor<ScrollBar>(source) is not null ||
+            FindVisualAncestor<TreeViewItem>(source) is not { DataContext: FolderTreeNodeViewModel node } item ||
+            string.IsNullOrEmpty(node.FullPath))
+            return;
+
+        if (item.IsSelected)
+        {
+            // Clicking the selected folder again opens it again (the tab may have moved on since); the selection
+            // does not change, so nothing else would.
+            if (!string.Equals(_viewModel.ActiveTab?.CurrentPath, node.FullPath, StringComparison.OrdinalIgnoreCase))
+                _ = _viewModel.NavigateToPathAsync(node.FullPath);
+            return;
+        }
+
+        MarkTreeSelectionByUser();
+    }
+
+    private void FolderTree_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key is Key.Up or Key.Down or Key.Left or Key.Right or Key.Home or Key.End or Key.PageUp or Key.PageDown)
+            MarkTreeSelectionByUser();
+    }
+
     private void FolderTree_SelectedItemChanged(object sender, RoutedPropertyChangedEventArgs<object> e)
     {
+        if (!_treeSelectionByUser)
+            return;
+
+        _treeSelectionByUser = false;
         if (e.NewValue is FolderTreeNodeViewModel node && !string.IsNullOrWhiteSpace(node.FullPath))
-        {
             _ = _viewModel.NavigateToPathAsync(node.FullPath);
+    }
+
+    private static T? FindVisualAncestor<T>(DependencyObject? element) where T : DependencyObject
+    {
+        while (element is not null)
+        {
+            if (element is T match)
+                return match;
+            element = element is System.Windows.Media.Visual or System.Windows.Media.Media3D.Visual3D
+                ? System.Windows.Media.VisualTreeHelper.GetParent(element)
+                : LogicalTreeHelper.GetParent(element);
         }
+        return null;
     }
 
     private const int WM_DEVICECHANGE = 0x0219;
@@ -359,20 +459,6 @@ public partial class MainWindow : Window
         if (msg == WM_DEVICECHANGE && wParam.ToInt64() is DBT_DEVICEARRIVAL or DBT_DEVICEREMOVECOMPLETE)
             _viewModel.OnDeviceChange();
         return IntPtr.Zero;
-    }
-
-    private void SidebarTreeView_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
-    {
-        if (!e.Handled)
-        {
-            e.Handled = true;
-            var forwarded = new MouseWheelEventArgs(e.MouseDevice, e.Timestamp, e.Delta)
-            {
-                RoutedEvent = UIElement.MouseWheelEvent,
-                Source = sender
-            };
-            SidebarScrollViewer.RaiseEvent(forwarded);
-        }
     }
 
     private void ToolsMenuButton_Click(object sender, RoutedEventArgs e)

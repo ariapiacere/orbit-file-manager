@@ -74,6 +74,9 @@ public sealed class AppSettings
     public double? WindowTop { get; set; }
     public bool IsWindowMaximized { get; set; } = false;
     public double SidebarWidth { get; set; } = 260;
+
+    /// <summary>Share of the sidebar below Favorites that the folder tree gets (the rest is Quick Access, Drives...).</summary>
+    public double SidebarTreeShare { get; set; } = 0.5;
     public double PreviewPanelWidth { get; set; } = 310;
 
     public string DefaultStartPath { get; set; } = string.Empty;

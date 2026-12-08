@@ -397,7 +397,10 @@
                 <Grid x:Name="SidebarRoot">
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto" />
-                        <RowDefinition Height="*" />
+                        <!-- Lists | splitter | folder tree: the split is set (and remembered) in code-behind -->
+                        <RowDefinition x:Name="SidebarListsRow" Height="*" />
+                        <RowDefinition x:Name="SidebarTreeSplitterRow" Height="Auto" />
+                        <RowDefinition x:Name="SidebarTreeRow" Height="*" />
                     </Grid.RowDefinitions>
 
                     <!-- Favorites dock: pinned at the top, never scrolls away with the rest of the sidebar. Many favorites
@@ -617,30 +620,6 @@
                             </ItemsControl.ItemTemplate>
                         </ItemsControl>
 
-                        <!-- Full Folder Tree (Hidden when MiniTreeMode is enabled) -->
-                        <StackPanel Visibility="{Binding MiniTreeMode, Converter={StaticResource BoolToVis}, ConverterParameter=Invert}">
-                            <TextBlock Text="FOLDER TREE"
-                                       FontSize="10.5"
-                                       FontWeight="Bold"
-                                       Foreground="{DynamicResource TextMutedBrush}"
-                                       Margin="6,2,0,4" />
-                            <TreeView ItemsSource="{Binding FolderTreeRoots}"
-                                      Background="Transparent"
-                                      BorderThickness="0"
-                                      Margin="0,0,0,10"
-                                      PreviewMouseWheel="SidebarTreeView_PreviewMouseWheel"
-                                      SelectedItemChanged="FolderTree_SelectedItemChanged">
-                                <TreeView.ItemTemplate>
-                                    <HierarchicalDataTemplate ItemsSource="{Binding Children}">
-                                        <StackPanel Orientation="Horizontal" Margin="2,1">
-                                            <Image Source="{Binding Icon}" Width="15" Height="15" Margin="0,0,6,0" VerticalAlignment="Center" />
-                                            <TextBlock Text="{Binding Name}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
-                                        </StackPanel>
-                                    </HierarchicalDataTemplate>
-                                </TreeView.ItemTemplate>
-                            </TreeView>
-                        </StackPanel>
-
                         <!-- Recent Locations (Also acts as compact path hierarchy in MiniTreeMode) -->
                         <TextBlock Text="RECENT LOCATIONS"
                                    FontSize="10.5"
@@ -665,6 +644,45 @@
 
                     </StackPanel>
                 </ScrollViewer>
+
+                <!-- Folder tree: its own area with its own scrolling, so it creates rows only for what is on screen
+                     (expanding a folder with 25,000 subfolders used to create them all and freeze the window).
+                     Hidden, with its splitter, in Mini mode. -->
+                <GridSplitter x:Name="SidebarTreeSplitter"
+                              Grid.Row="2"
+                              Height="7"
+                              Style="{StaticResource SidebarTreeSplitterStyle}"
+                              DragCompleted="SidebarTreeSplitter_DragCompleted"
+                              MouseDoubleClick="SidebarTreeSplitter_MouseDoubleClick" />
+                <DockPanel x:Name="FolderTreeSection" Grid.Row="3" Margin="8,2,4,8">
+                    <TextBlock DockPanel.Dock="Top"
+                               Text="FOLDER TREE"
+                               FontSize="10.5"
+                               FontWeight="Bold"
+                               Foreground="{DynamicResource TextMutedBrush}"
+                               Margin="6,2,0,4" />
+                    <TreeView x:Name="FolderTreeView"
+                              ItemsSource="{Binding FolderTreeRoots}"
+                              Background="Transparent"
+                              BorderThickness="0"
+                              VirtualizingPanel.IsVirtualizing="True"
+                              VirtualizingPanel.VirtualizationMode="Recycling"
+                              VirtualizingPanel.ScrollUnit="Pixel"
+                              ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                              PreviewMouseLeftButtonDown="FolderTree_PreviewMouseLeftButtonDown"
+                              PreviewKeyDown="FolderTree_PreviewKeyDown"
+                              SelectedItemChanged="FolderTree_SelectedItemChanged">
+                        <TreeView.ItemTemplate>
+                            <HierarchicalDataTemplate ItemsSource="{Binding Children}">
+                                <!-- DockPanel, not a horizontal StackPanel: long names end in "..." instead of being cut off -->
+                                <DockPanel Margin="2,1">
+                                    <Image DockPanel.Dock="Left" Source="{Binding Icon}" Width="15" Height="15" Margin="0,0,6,0" VerticalAlignment="Center" />
+                                    <TextBlock Text="{Binding Name}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                                </DockPanel>
+                            </HierarchicalDataTemplate>
+                        </TreeView.ItemTemplate>
+                    </TreeView>
+                </DockPanel>
                 </Grid>
             </Border>
 

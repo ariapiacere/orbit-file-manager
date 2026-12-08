@@ -623,6 +623,10 @@ public partial class MainViewModel : ObservableObject, IDisposable
         Drives.Clear();
         FolderTreeRoots.Clear();
 
+        // The old tree's folders stop reading and checking in the background.
+        _folderTree?.Cancel();
+        _folderTree = null;
+
         foreach (var (drive, hasChildren) in fresh)
         {
             Drives.Add(drive);
@@ -634,15 +638,22 @@ public partial class MainViewModel : ObservableObject, IDisposable
                     drive.Icon,
                     isDriveRoot: true,
                     mayHaveChildren: hasChildren,
-                    _browserService,
-                    _shellService,
-                    _settingsService));
+                    FolderTree));
             }
         }
 
         if (ActiveTab is not null)
             UpdateDriveSpaceSummary(ActiveTab.CurrentPath);
     }
+
+    private FolderTreeContext? _folderTree;
+
+    /// <summary>What the current folder tree's nodes share; replaced (and the old one stopped) when the tree is rebuilt.</summary>
+    private FolderTreeContext FolderTree => _folderTree ??= new FolderTreeContext(
+        new FileSystemFolderTreeSource(_browserService, _settingsService),
+        _ui,
+        _shellService.GetEntryMetadata("Directory", string.Empty, isDirectory: true, largeIcon: false).Icon,
+        (path, reason) => StatusMessage = $"Could not open {path}. {reason}");
 
     // ─── Drives plugged in / removed while Orbit runs ──────────────────────────
 
@@ -731,7 +742,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
             {
                 FolderTreeRoots.Insert(Math.Min(i, FolderTreeRoots.Count), new FolderTreeNodeViewModel(
                     drive.DisplayLabel, drive.RootPath, drive.Icon, isDriveRoot: true, mayHaveChildren: hasChildren,
-                    _browserService, _shellService, _settingsService));
+                    FolderTree));
             }
             else if (existing != i && i < FolderTreeRoots.Count)
             {
@@ -2574,6 +2585,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         _disposed = true;
         _driveWatcher?.Dispose();
         _driveWatcher = null;
+        _folderTree?.Cancel();
         _sessionAutoSaver?.Dispose(); // the window saved the final session just before
         _sessionAutoSaver = null;
         CancellationHelper.CancelAndClear(ref _previewCts);

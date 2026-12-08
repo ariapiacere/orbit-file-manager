@@ -2,6 +2,7 @@ using OrbitFileManager.Models;
 using OrbitFileManager.Services.Settings;
 using OrbitFileManager.Utilities;
 using System.IO;
+using System.IO.Enumeration;
 
 namespace OrbitFileManager.Services.FileSystem;
 
@@ -185,50 +186,70 @@ public sealed class FileBrowserService
         }, cancellationToken);
     }
 
-    public Task<IReadOnlyList<DirectoryInfo>> GetSubdirectoriesAsync(
-        string directoryPath,
-        bool includeHidden,
-        bool includeSystem,
-        CancellationToken cancellationToken)
+    /// <summary>
+    /// Lists the subfolders of <paramref name="directoryPath"/>, sorted by name, for the folder tree. Unlike a plain
+    /// enumeration it reports a folder that cannot be read (gone, offline, access denied) as a failure instead of as
+    /// empty, so the tree can try again later. Call it off the UI thread: an offline share answers after ~20 s.
+    /// </summary>
+    public SubfolderListing ListSubfolders(string directoryPath, bool includeHidden, bool includeSystem, CancellationToken cancellationToken)
     {
-        return Task.Run<IReadOnlyList<DirectoryInfo>>(() =>
+        try
         {
-            try
+            var options = new EnumerationOptions
             {
-                var info = new DirectoryInfo(directoryPath);
-                if (!info.Exists)
-                    return [];
+                IgnoreInaccessible = false,
+                ReturnSpecialDirectories = false,
+                RecurseSubdirectories = false,
+                AttributesToSkip = BuildSkippedAttributes(includeHidden, includeSystem)
+            };
 
-                var options = new EnumerationOptions
-                {
-                    IgnoreInaccessible = true,
-                    ReturnSpecialDirectories = false,
-                    RecurseSubdirectories = false,
-                    AttributesToSkip = BuildSkippedAttributes(includeHidden, includeSystem)
-                };
+            var folders = new FileSystemEnumerable<SubfolderEntry>(
+                directoryPath,
+                (ref FileSystemEntry entry) => new SubfolderEntry(entry.FileName.ToString(), entry.ToFullPath()),
+                options)
+            {
+                ShouldIncludePredicate = (ref FileSystemEntry entry) => entry.IsDirectory
+            };
 
-                var list = new List<DirectoryInfo>();
-                foreach (DirectoryInfo sub in info.EnumerateDirectories("*", options))
-                {
+            var list = new List<SubfolderEntry>();
+            foreach (SubfolderEntry folder in folders)
+            {
+                if ((list.Count & 255) == 0)
                     cancellationToken.ThrowIfCancellationRequested();
-                    list.Add(sub);
-                }
+                list.Add(folder);
+            }
 
-                list.Sort((a, b) => string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase));
-                return list;
-            }
-            catch
-            {
-                return [];
-            }
-        }, cancellationToken);
+            list.Sort((a, b) => string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase));
+            return SubfolderListing.Listed(list);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return SubfolderListing.Failed("The folder does not exist or is disconnected.");
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return SubfolderListing.Failed("Access denied.");
+        }
+        catch (IOException ex)
+        {
+            return SubfolderListing.Failed(ex.Message);
+        }
+        catch (Exception ex)
+        {
+            _logger.Warn("FileBrowser", $"Could not list the subfolders of {directoryPath}", ex);
+            return SubfolderListing.Failed(ex.Message);
+        }
     }
 
+    /// <summary>True when the folder has at least one subfolder that would be listed. A folder that cannot be read has none.</summary>
     public bool HasAccessibleSubdirectories(string directoryPath, bool includeHidden, bool includeSystem)
     {
         try
         {
-            var info = new DirectoryInfo(directoryPath);
             var options = new EnumerationOptions
             {
                 IgnoreInaccessible = true,
@@ -237,8 +258,11 @@ public sealed class FileBrowserService
                 AttributesToSkip = BuildSkippedAttributes(includeHidden, includeSystem)
             };
 
-            using var enumerator = info.EnumerateDirectories("*", options).GetEnumerator();
-            return enumerator.MoveNext();
+            var folders = new FileSystemEnumerable<bool>(directoryPath, (ref FileSystemEntry _) => true, options)
+            {
+                ShouldIncludePredicate = (ref FileSystemEntry entry) => entry.IsDirectory
+            };
+            return folders.Any();
         }
         catch
         {

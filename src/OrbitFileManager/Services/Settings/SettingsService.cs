@@ -103,6 +103,9 @@ public sealed class SettingsService
         settings.WindowWidth = Math.Clamp(settings.WindowWidth, 860, 5120);
         settings.WindowHeight = Math.Clamp(settings.WindowHeight, 560, 2880);
         settings.SidebarWidth = Math.Clamp(settings.SidebarWidth, 180, 520);
+        settings.SidebarTreeShare = double.IsFinite(settings.SidebarTreeShare)
+            ? Math.Clamp(settings.SidebarTreeShare, 0.15, 0.85)
+            : 0.5;
         settings.PreviewPanelWidth = Math.Clamp(settings.PreviewPanelWidth, 220, 620);
 
         settings.LastOpenTabs ??= [];

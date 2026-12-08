@@ -1,5 +1,76 @@
 # Engineering Handoff — Orbit File Manager (For Claude)
 
+## 2026-12-09 (after 1.3.2) — Folder tree: big folders open at once, rows are virtualized, failed folders retry
+
+Item 8 of the improvement plan. 1.3.2 is released; this is not.
+
+**What was wrong** (confirmed in code and in the harness, 1.3.2):
+- `FolderTreeNodeViewModel.LoadChildrenAsync` listed subfolders in the background, then on the UI thread called
+  `HasAccessibleSubdirectories` (a directory read) for every child to decide its expand arrow, and added the
+  children one `Add` at a time.
+- The `TreeView` sat in a `StackPanel` inside the sidebar `ScrollViewer`, so it could not virtualize: every
+  subfolder got a `TreeViewItem`. Expanding `C:\Windows\WinSxS` (25,513 folders) froze the window 13–16 s and
+  took +1.5 GB.
+- `_childrenLoaded` was set before loading and `GetSubdirectoriesAsync` turned any error into "no subfolders": a
+  folder expanded while its share was offline (or its drive not ready) lost its arrow until F5 rebuilt the tree.
+- Clicking the folder already selected in the tree did nothing (selection does not change, and only
+  `SelectedItemChanged` navigated).
+
+**Design**
+- `IFolderTreeSource` (`Services/FileSystem/FolderTreeSource.cs`): `ListSubfolders` (`FileBrowserService
+  .ListSubfolders`, `FileSystemEnumerable` with `IgnoreInaccessible = false`, so gone/offline/access denied comes
+  back as `SubfolderListing.Failed(message)`), `HasSubfolders`, `IsNetworkPath` (UNC or `DriveType.Network`,
+  cached per root). `FileSystemFolderTreeSource` reads the hidden/system settings at each call.
+- `FolderTreeContext`: source, `IUiDispatcher`, folder icon, error callback, and a token. `MainViewModel` keeps one
+  per tree (`FolderTree`), cancels and drops it in `ApplyRebuiltDrives` (F5, hidden-files switch) and `Dispose`.
+- Node load: one `Task.Run` lists the folder and builds the child nodes; it checks arrows (`HasSubfolders`) for up
+  to `ArrowCheckBudget` (150 ms); folders not reached show an arrow. The UI thread gets one `ReplaceAll` on
+  `Children` (now a `BulkObservableCollection`). The remaining checks run on a worker and remove unneeded arrows
+  in batches (≤256 or every 100 ms). Network folders skip the checks: every child shows an arrow, an empty one
+  loses it when expanded. A failed listing folds the node back up, keeps the "Loading..." row (the arrow) and
+  reports "Could not open {path}. {reason}" in the status bar; the next expand lists it again.
+- Sidebar: `SidebarRoot` rows are Favorites | lists (Quick Access, Workspaces, Drives, Recent — Recent now sits
+  above the tree) | `SidebarTreeSplitter` | `FolderTreeSection`. The tree has its own scrolling with
+  `VirtualizingPanel.IsVirtualizing`, `Recycling`, `ScrollUnit=Pixel`; the implicit `TreeViewItem` style now sets
+  a `VirtualizingStackPanel` items panel (it replaces the theme style, which normally does). The split is
+  `AppSettings.SidebarTreeShare` (0.15–0.85, default 0.5), saved when the splitter is dropped; double-click resets;
+  Mini mode collapses tree and splitter (`SyncSidebarLayout` in code-behind). Tree rows use a `DockPanel`, so long
+  names end in "...".
+- Navigation only on user input: `PreviewMouseLeftButtonDown` (not on the arrow or scrollbar) and arrow/Home/End/
+  Page keys mark the next `SelectedItemChanged` as the user's (cleared at Input priority); with recycled rows,
+  scrolling a selected folder back into view can re-select it by itself, and that must not open it. Clicking the
+  selected folder opens it again if the tab has moved elsewhere.
+- Not done (optional in the plan): the tree does not follow the current folder, and F5 still rebuilds (and folds)
+  the whole tree.
+
+Measured in the real app (harness `treeperf`, folder expanded at the top of the tree's view):
+
+| | 1.3.2 | Now |
+|---|---|---|
+| Expand a folder of 3,000 subfolders: shown after | 1.6–1.8 s | 58–117 ms |
+| longest UI stall | 1.6–1.8 s | 8–15 ms |
+| rows created / memory | 3,000 / +177 MB | 13 / +5 MB |
+| Expand `C:\Windows\WinSxS` (25,513): shown after | 13–16 s | 187–247 ms |
+| longest UI stall | 13–16 s | 1–6 ms |
+| rows created / memory | 25,513 / +1.5 GB | 20 / +17–25 MB |
+| Folder unreadable when expanded, back later | arrow lost until F5 | keeps arrow, loads on next expand |
+| Click on the already selected folder | nothing | opens it |
+
+Tests: `FolderTreeTests` (6): 3,000 real subfolders arrive in one Reset with every UI step < 50 ms and the right
+arrows; 600 slow checks: the list shows before they are done and all arrows settle afterwards; a failed folder
+folds back with its arrow, reports the error, and loads on the next expand; network folders are not checked and an
+empty one loses its arrow; cancelling the context stops the arrow checks; `ListSubfolders` reports a missing
+folder, sorts, and leaves hidden folders out unless asked. 235 pass. Harness: new mode `treeperf` (3,000 folders
+in `%USERPROFILE%\orbit-tree-test`, deleted afterwards, plus WinSxS; also click, re-click, Down, holding Down past
+the view, Page Down, scrolling without opening, a folder picked earlier not taking the highlight back when scrolled
+into view, Mini mode, splitter drag and double-click: 22 checks), first in `runall.sh`. Full regression passes.
+`favdock` now counts the lists and the tree together as "the rest of the sidebar". The harness click helper raises
+`Mouse.MouseDown` (bubbling) — raising `MouseLeftButtonDown` directly only reaches the element it is raised on.
+`runall.sh` now starts from an empty harness session and `previewperf` resets the panes first: a dual-pane session
+with the right pane active, left by single-mode runs, made `previewperf` look in the wrong list.
+The recycled-row highlight case was checked with WPF's own handling only: the `TreeView` already keeps a folder
+picked earlier from taking the highlight back, so no view-model rule was added for it.
+
 ## 2026-12-08 (night, after 1.3.1) — Batch rename stays responsive on big selections and never leaves names half-changed; preview decodes once
 
 Item 9 of the improvement plan. 1.3.1 is released; this is not.

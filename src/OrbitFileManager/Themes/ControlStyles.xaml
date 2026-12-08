@@ -806,6 +806,15 @@
         <Setter Property="IsExpanded" Value="{Binding IsExpanded, Mode=TwoWay}" />
         <Setter Property="IsSelected" Value="{Binding IsSelected, Mode=TwoWay}" />
         <Setter Property="FocusVisualStyle" Value="{x:Null}" />
+        <!-- Subfolders go in a virtualizing panel, so a folder with thousands of them only creates the rows on screen.
+             This style replaces the theme's, which is where that setting normally comes from. -->
+        <Setter Property="ItemsPanel">
+            <Setter.Value>
+                <ItemsPanelTemplate>
+                    <VirtualizingStackPanel />
+                </ItemsPanelTemplate>
+            </Setter.Value>
+        </Setter>
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="{x:Type TreeViewItem}">
@@ -918,6 +927,12 @@
                 </ControlTemplate>
             </Setter.Value>
         </Setter>
+    </Style>
+
+    <!-- Between the sidebar lists and the folder tree. -->
+    <Style x:Key="SidebarTreeSplitterStyle" TargetType="{x:Type GridSplitter}" BasedOn="{StaticResource HorizontalPaneSplitterStyle}">
+        <Setter Property="ResizeBehavior" Value="PreviousAndNext" />
+        <Setter Property="ToolTip" Value="Drag to resize the folder tree • Double-click to reset" />
     </Style>
 
 </ResourceDictionary>
