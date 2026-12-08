@@ -70,6 +70,19 @@ public sealed class BatchRenameService
 
     public bool CanUndo => _undoStack.Count > 0;
 
+    /// <summary>
+    /// What the last batch rename or undo that succeeded changed, old path to new path; empty after one that failed.
+    /// Lets the app carry tags along and send tabs inside renamed folders after them.
+    /// </summary>
+    public IReadOnlyList<RenamePair> LastRenamed { get; private set; } = [];
+
+    /// <summary>The renames the next undo would reverse, or null when there is nothing to undo.</summary>
+    public IReadOnlyList<RenamePair>? PeekUndo()
+    {
+        lock (_undoStack)
+            return _undoStack.Count > 0 ? _undoStack.Peek() : null;
+    }
+
     public BatchRenameService(StructuredLogger logger)
     {
         _logger = logger;
@@ -236,6 +249,7 @@ public sealed class BatchRenameService
     {
         return Task.Run<(bool, int, string?)>(() =>
         {
+            LastRenamed = [];
             if (!plan.CanApply)
                 return (false, 0, "The rename plan contains unresolved validation conflicts or no changes.");
 
@@ -264,6 +278,7 @@ public sealed class BatchRenameService
                 {
                     _undoStack.Push(completedPairs);
                 }
+                LastRenamed = completedPairs;
 
                 _logger.Info("BatchRename", $"Successfully renamed {completedPairs.Count} items.");
                 return (true, completedPairs.Count, null);
@@ -295,6 +310,7 @@ public sealed class BatchRenameService
     {
         return Task.Run<(bool, int, string?)>(() =>
         {
+            LastRenamed = [];
             IReadOnlyList<RenamePair>? batch;
             lock (_undoStack)
             {
@@ -332,6 +348,7 @@ public sealed class BatchRenameService
                 }
 
                 _logger.Info("BatchRename", $"Undid batch rename of {batch.Count} items.");
+                LastRenamed = batch.Select(p => new RenamePair(p.NewFullPath, p.PreviousFullPath, p.IsDirectory)).ToList();
                 return (true, batch.Count, null);
             }
             catch (Exception ex)

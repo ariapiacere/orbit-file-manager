@@ -269,10 +269,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
         _operationQueue.ConflictResolver = _dialogService.ResolveConflictAsync;
         _operationQueue.OnJobFinishedRefresh = async job =>
         {
-            // Like Explorer: what a copy, move or drop just made ends up selected in the folder it landed in.
-            var created = job.CreatedPaths.ToList();
             if (Application.Current?.Dispatcher is { } disp)
-                await disp.InvokeAsync(async () => await RefreshAffectedTabsAsync(job.DestinationDirectory, created));
+                await disp.InvokeAsync(() => AfterTransferJobAsync(job));
         };
         // A folder being moved by renaming: let go of the watchers in it, then follow it to its new place.
         _operationQueue.ReleaseHandlesUnder = folder =>
@@ -280,14 +278,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
             foreach (var tab in TabsInside(folder))
                 tab.ReleaseWatcher();
         };
-        _operationQueue.FolderRenamed = (oldPath, newPath) =>
-        {
-            foreach (var tab in TabsInside(oldPath))
-            {
-                string relative = Path.GetRelativePath(oldPath, tab.CurrentPath);
-                _ = tab.NavigateAsync(relative == "." ? newPath : Path.Combine(newPath, relative), recordHistory: false);
-            }
-        };
+        _operationQueue.FolderRenamed = (oldPath, newPath) => FollowRenamedFolder(oldPath, newPath);
         QueuedTransferHandler = (sources, dest, move) =>
         {
             var job = _operationQueue.EnqueueTransfer(sources, dest, move);
@@ -1424,7 +1415,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
             return;
 
         string? parent = Path.GetDirectoryName(item.FullPath);
-        if (await PathProbe.DirectoryExistsAsync(parent))
+        if (parent is not null && await PathProbe.DirectoryExistsAsync(parent))
         {
             if (ActiveTab.IsSearchTab)
             {
@@ -1537,16 +1528,22 @@ public partial class MainViewModel : ObservableObject, IDisposable
         if (newName is null || string.Equals(newName, target.Name, StringComparison.Ordinal))
             return;
 
-        var (success, newPath, error) = await _fileOperationService.RenameAsync(target.FullPath, newName.Trim());
-        if (!success)
+        string oldPath = target.FullPath;
+        var released = target.IsDirectory ? ReleaseWatchersInside([oldPath]) : [];
+        var (success, newPath, error) = await _fileOperationService.RenameAsync(oldPath, newName.Trim());
+        if (!success || newPath is null)
         {
+            AfterFolderRenames(released, []);
             _dialogService.ShowError("Rename Failed", error ?? "Unable to rename item.");
             return;
         }
 
-        await RefreshAffectedTabsAsync();
-        if (ActiveTab is not null && !ActiveTab.IsSearchTab)
-            await ActiveTab.RefreshAsync(preserveSelection: false, explicitSelectPath: newPath);
+        _metadataService.MovePaths([(oldPath, newPath)]);
+        AfterFolderRenames(released, target.IsDirectory ? [(oldPath, newPath)] : []);
+        var renamingTab = ActiveTab;
+        await RefreshTabsShowingAsync(
+            [PathValidator.GetParentDirectoryPath(newPath)],
+            select: tab => ReferenceEquals(tab, renamingTab) ? [newPath] : null);
 
         StatusMessage = $"Renamed to '{newName.Trim()}'.";
     }
@@ -1557,9 +1554,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
         if (ActiveTab is null)
             return;
 
-        var targets = ActiveTab.SelectedItems.Count > 0
-            ? ActiveTab.SelectedItems.Select(i => i.FullPath).ToList()
-            : ActiveTab.DisplayedItems.Select(i => i.FullPath).ToList();
+        var items = ActiveTab.SelectedItems.Count > 0 ? ActiveTab.SelectedItems.ToList() : ActiveTab.DisplayedItems.ToList();
+        var targets = items.Select(i => i.FullPath).ToList();
 
         if (targets.Count == 0)
         {
@@ -1567,15 +1563,24 @@ public partial class MainViewModel : ObservableObject, IDisposable
             return;
         }
 
+        var released = ReleaseWatchersInside(items.Where(i => i.IsDirectory).Select(i => i.FullPath));
         int? count = _dialogService.ShowBatchRenameDialog(_batchRenameService, targets);
         CanUndoBatchRename = _batchRenameService.CanUndo;
         UndoLastBatchRenameCommand.NotifyCanExecuteChanged();
 
-        if (count.HasValue && count.Value > 0)
-        {
-            await RefreshAffectedTabsAsync();
+        var renamed = count > 0 ? _batchRenameService.LastRenamed : [];
+        await AfterBatchRenameAsync(released, renamed);
+        if (count > 0)
             StatusMessage = $"Batch renamed {count.Value:N0} item(s). Press Ctrl+Z to undo.";
-        }
+    }
+
+    /// <summary>After a batch rename or its undo: tags and tabs inside renamed folders follow, the folders reload.</summary>
+    private async Task AfterBatchRenameAsync(IReadOnlyList<BrowserTabViewModel> released, IReadOnlyList<RenamePair> renamed)
+    {
+        _metadataService.MovePaths(renamed.Select(p => (p.PreviousFullPath, p.NewFullPath)));
+        AfterFolderRenames(released, renamed.Where(p => p.IsDirectory).Select(p => (p.PreviousFullPath, p.NewFullPath)));
+        if (renamed.Count > 0)
+            await RefreshTabsShowingAsync(AffectedTabs.ParentFolders(renamed.Select(p => p.NewFullPath)));
     }
 
     private bool CanExecuteUndoBatchRename() => _batchRenameService.CanUndo;
@@ -1583,17 +1588,19 @@ public partial class MainViewModel : ObservableObject, IDisposable
     [RelayCommand(CanExecute = nameof(CanExecuteUndoBatchRename))]
     public async Task UndoLastBatchRenameAsync()
     {
+        var renamedFolders = _batchRenameService.PeekUndo()?.Where(p => p.IsDirectory).Select(p => p.NewFullPath) ?? [];
+        var released = ReleaseWatchersInside(renamedFolders);
         var (ok, restoredCount, err) = await _batchRenameService.UndoLastBatchRenameWrapperAsync();
         CanUndoBatchRename = _batchRenameService.CanUndo;
         UndoLastBatchRenameCommand.NotifyCanExecuteChanged();
 
+        await AfterBatchRenameAsync(released, ok ? _batchRenameService.LastRenamed : []);
         if (!ok)
         {
             _dialogService.ShowError("Undo Batch Rename", err ?? "Unable to undo batch rename.");
             return;
         }
 
-        await RefreshAffectedTabsAsync();
         StatusMessage = $"Undid batch rename ({restoredCount:N0} item(s) restored).";
     }
 
@@ -1720,7 +1727,13 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 statusProgress: progress,
                 cancellationToken: cts.Token);
 
-            await RefreshAffectedTabsAsync(destinationPath, result.CreatedOrUpdatedPaths);
+            var changed = new List<string?> { destinationPath };
+            if (isMove)
+                changed.AddRange(AffectedTabs.ParentFolders(sourcePaths));
+            await RefreshTabsShowingAsync(
+                changed,
+                removedTrees: isMove ? sourcePaths : null,
+                select: tab => PathValidator.PathsEqual(tab.CurrentPath, destinationPath) ? result.CreatedOrUpdatedPaths : null);
 
             if (result.IsCancelled)
             {
@@ -1903,10 +1916,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
         string? normalizedHex = string.IsNullOrWhiteSpace(colorHex) ? null : colorHex;
         foreach (var item in ActiveTab.SelectedItems)
-        {
             item.ColorTagHex = normalizedHex;
-            _metadataService.SetColorTag(item.FullPath, normalizedHex);
-        }
+        _metadataService.SetColorTags(ActiveTab.SelectedItems.Select(i => i.FullPath), normalizedHex); // one save for all
 
         StatusMessage = normalizedHex is null ? "Cleared color tag." : "Applied color tag.";
     }
@@ -1982,7 +1993,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         _settingsService.Save();
 
         Task drives = RefreshDrivesAndTreeAsync();
-        await RefreshAffectedTabsAsync();
+        await RefreshAllTabsAsync();
         await drives;
 
         StatusMessage = ShowHiddenFiles ? "Showing hidden files." : "Hidden files concealed.";
@@ -2051,7 +2062,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
             previousSystem != _settingsService.Current.ShowSystemFiles)
         {
             Task drives = RefreshDrivesAndTreeAsync();
-            await RefreshAffectedTabsAsync();
+            await RefreshAllTabsAsync();
             await drives;
         }
 
@@ -2102,7 +2113,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
         if (modified)
         {
-            await RefreshAffectedTabsAsync();
+            await RefreshTabsShowingAsync([targetFolder], removedTrees: [targetFolder]);
             StatusMessage = "Refreshed tabs after duplicate cleanup.";
         }
     }
@@ -2291,20 +2302,92 @@ public partial class MainViewModel : ObservableObject, IDisposable
         }
     }
 
-    /// <param name="selectInFolder">With <paramref name="selectPaths"/>: tabs showing this folder select those items
-    /// instead of keeping their selection (the items a copy or move just wrote there).</param>
-    public async Task RefreshAffectedTabsAsync(string? selectInFolder = null, IReadOnlyList<string>? selectPaths = null)
+    /// <summary>Reloads every open folder tab, all at once: for settings that change what every list shows.</summary>
+    public async Task RefreshAllTabsAsync()
+    {
+        _thumbnailService.ClearCache();
+        await Task.WhenAll(GetAllOpenTabs().Select(tab => tab.RefreshAsync(preserveSelection: true)));
+    }
+
+    /// <summary>
+    /// Reloads, all at once, only the folder tabs a file operation changed (see <see cref="AffectedTabs.ShouldReload"/>);
+    /// a tab on an offline share elsewhere no longer holds them up. The folder watchers catch anything else.
+    /// </summary>
+    /// <param name="select">Items a tab should select instead of keeping its selection (null: keep it).</param>
+    private async Task RefreshTabsShowingAsync(
+        IReadOnlyCollection<string?> changedFolders,
+        IReadOnlyCollection<string>? removedTrees = null,
+        Func<BrowserTabViewModel, IReadOnlyList<string>?>? select = null)
     {
         // A replacement can have the same size and timestamp as the previous file.
         _thumbnailService.ClearCache();
-        foreach (var tab in GetAllOpenTabs())
+        var tabs = GetAllOpenTabs()
+            .Where(t => !t.IsSearchTab && AffectedTabs.ShouldReload(t.CurrentPath, t.IsLoading, changedFolders, removedTrees))
+            .ToList();
+        await Task.WhenAll(tabs.Select(tab => select?.Invoke(tab) is { Count: > 0 } paths
+            ? tab.RefreshAsync(preserveSelection: false, explicitSelectPaths: paths)
+            : tab.RefreshAsync(preserveSelection: true)));
+    }
+
+    /// <summary>After a queued copy or move: tags follow what moved, and the folders it touched reload.</summary>
+    private Task AfterTransferJobAsync(FileOperationJob job)
+    {
+        if (job.IsMove && job.MovedItems is { Count: > 0 } moved)
+            _metadataService.MovePaths(moved);
+
+        // Like Explorer: what a copy, move or drop just made ends up selected in the folder it landed in.
+        var created = job.CreatedPaths.ToList();
+        var changed = new List<string?> { job.DestinationDirectory };
+        if (job.IsMove)
+            changed.AddRange(AffectedTabs.ParentFolders(job.SourcePaths));
+        return RefreshTabsShowingAsync(
+            changed,
+            removedTrees: job.IsMove ? job.SourcePaths : null,
+            select: tab => PathValidator.PathsEqual(tab.CurrentPath, job.DestinationDirectory) ? created : null);
+    }
+
+    /// <summary>Tabs showing a folder that was renamed or moved, or a folder inside it, go to its new place.</summary>
+    private void FollowRenamedFolder(string oldPath, string newPath)
+    {
+        foreach (var tab in TabsInside(oldPath))
         {
-            bool showsDestination = selectPaths is { Count: > 0 } && selectInFolder is not null &&
-                                    !tab.IsSearchTab && PathValidator.PathsEqual(tab.CurrentPath, selectInFolder);
-            if (showsDestination)
-                await tab.RefreshAsync(preserveSelection: false, explicitSelectPaths: selectPaths);
-            else
-                await tab.RefreshAsync(preserveSelection: true);
+            string relative = Path.GetRelativePath(oldPath, tab.CurrentPath);
+            _ = tab.NavigateAsync(relative == "." ? newPath : Path.Combine(newPath, relative), recordHistory: false);
+        }
+    }
+
+    /// <summary>
+    /// Lets go of the folder watchers of tabs showing these folders or a folder inside them: Windows refuses to
+    /// rename a folder while a watcher has it open. Returns the tabs, to hand to <see cref="AfterFolderRenames"/>.
+    /// </summary>
+    private List<BrowserTabViewModel> ReleaseWatchersInside(IEnumerable<string> folders)
+    {
+        var released = folders.SelectMany(TabsInside).Distinct().ToList();
+        foreach (var tab in released)
+            tab.ReleaseWatcher();
+        return released;
+    }
+
+    /// <summary>
+    /// Tabs inside a folder that was renamed follow it; the other released tabs (the rename failed or was cancelled)
+    /// reload, which watches their folder again.
+    /// </summary>
+    private void AfterFolderRenames(IReadOnlyList<BrowserTabViewModel> released, IEnumerable<(string From, string To)> renamedFolders)
+    {
+        if (released.Count == 0)
+            return;
+
+        var followed = new HashSet<BrowserTabViewModel>();
+        foreach (var (from, to) in renamedFolders)
+        {
+            followed.UnionWith(TabsInside(from));
+            FollowRenamedFolder(from, to);
+        }
+
+        foreach (var tab in released)
+        {
+            if (!followed.Contains(tab))
+                _ = tab.RefreshAsync(preserveSelection: true);
         }
     }
 

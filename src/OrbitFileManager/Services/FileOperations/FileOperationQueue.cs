@@ -93,6 +93,13 @@ public partial class FileOperationJob : ObservableObject
         OnPropertyChanged(nameof(ItemsToolTip));
     }
 
+    /// <summary>For a move: where each item that made it ended up (source, target). Read on the UI thread.</summary>
+    public IReadOnlyList<(string Source, string Target)> MovedItems =>
+        IsMove
+            ? _outcomes.Where(o => o.Value.Outcome == JobItemOutcome.Done && o.Value.Target is not null)
+                .Select(o => (o.Key, o.Value.Target!)).ToList()
+            : [];
+
     /// <summary>Hover text for the queue row: where from, where to, and every item with what happened to it.</summary>
     public string ItemsToolTip
     {
@@ -733,6 +740,10 @@ public sealed class FileOperationQueue : ObservableObject, IDisposable
         {
             DeleteTreeEvenIfReadOnly(source); // everything was copied; only now remove the source
         }
+
+        // Tabs that were showing the folder (or a folder in it) go to its new place, as after a rename.
+        if (FolderRenamed is { } renamed)
+            DispatchUi(() => renamed(source.FullName, destDir));
     }
 
     private void TransferTree(

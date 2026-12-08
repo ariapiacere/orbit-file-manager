@@ -182,6 +182,27 @@ public sealed class QueuedMoveTests : IDisposable
         Assert.Equal("old", File.ReadAllText(Path.Combine(dst, "taken.txt")));
         Assert.True(File.Exists(Path.Combine(src, "taken.txt"))); // skipped: stays
         Assert.Equal(2, job.CreatedPaths.Count);
+
+        // What made it, for tags to follow; the skipped file keeps its tag where it is.
+        Assert.Equal(
+            [(Path.Combine(src, "folder"), Path.Combine(dst, "folder")), (Path.Combine(src, "free.txt"), Path.Combine(dst, "free.txt"))],
+            job.MovedItems.OrderBy(m => m.Source, StringComparer.OrdinalIgnoreCase).ToList());
+    }
+
+    [Fact]
+    public async Task CopyJob_ReportsNothingMoved()
+    {
+        string src = Path.Combine(_root, "src");
+        string dst = Path.Combine(_root, "dst");
+        Directory.CreateDirectory(src);
+        Directory.CreateDirectory(dst);
+        File.WriteAllText(Path.Combine(src, "a.txt"), "a");
+
+        var job = await RunAsync([Path.Combine(src, "a.txt")], dst, move: false);
+
+        Assert.Equal(JobStatus.Completed, job.Status);
+        Assert.Single(job.CreatedPaths);
+        Assert.Empty(job.MovedItems);
     }
 
     [Fact]

@@ -1,5 +1,52 @@
 # Engineering Handoff — Orbit File Manager (For Claude)
 
+## 2026-12-08 (evening) — Only touched tabs reload; tags follow renames and moves; renaming a watched folder works
+
+Items 4 and 6 of the improvement plan, plus the rename bug they exposed. 1.2.12 is released; this is not.
+
+**4. A file operation reloads only the tabs it touched** (`Utilities/AffectedTabs.cs`, `MainViewModel`).
+- `RefreshTabsShowingAsync(changedFolders, removedTrees, select)` replaces `RefreshAffectedTabsAsync`, which reloaded
+  every open tab one after another (an offline tab listed first held up the destination for its ~21 s timeout).
+  Tabs reload in parallel (`Task.WhenAll`); the folder watchers catch everything else.
+- `AffectedTabs.ShouldReload`: a tab reloads when it lists a changed folder (destination; for a move also the
+  sources' parents), or is at/inside a moved source and not already loading (a tab following a renamed folder is
+  loading, so it is not pulled back). Duplicate finder: tabs at/inside the scanned folder. Settings and the hidden
+  files toggle still reload every tab (`RefreshAllTabsAsync`, now in parallel).
+- Queue jobs: `AfterTransferJobAsync` (UI thread) moves tags, then reloads; the destination selects what was created.
+
+**6. Tags and notes** (`MetadataStoreService`).
+- `SetColorTags(paths, hex)` saves item_metadata.json once (tagging 5,000 files used to write it 5,000 times);
+  unchanged tags are not written. `SaveCount` is for tests. The store is now locked (safe from any thread).
+- `MovePaths(pairs)` carries an item's entry and, for a folder, every entry inside it to the new path. All pairs apply
+  at once (a name swap swaps tags); the closest moved ancestor decides; a case-only rename rewrites the key.
+- Called after: F2 rename, batch rename and its undo (`BatchRenameService.LastRenamed`, `PeekUndo()`), and queue
+  moves (`FileOperationJob.MovedItems`: Done items with their target, incl. "keep both" names). Skipped items keep
+  their tag where they are. Not done: copies do not copy tags; deleting does not remove the tag entry (a new file
+  with the same name later shows the old tag) — both as before.
+
+**Rename of a folder another tab is inside used to fail** ("access denied": that tab's watcher holds the folder, same
+pitfall as the queue move). F2 rename, batch rename and its undo now `ReleaseWatchersInside` the folders first;
+afterwards `AfterFolderRenames` sends tabs inside a renamed folder to its new place (`FollowRenamedFolder`, also used
+by the queue) and reloads the others, which watches them again. For batch rename the watchers are released before
+the (modal) dialog opens.
+
+A folder moved to another drive (copy, then delete) now also calls `FolderRenamed` once its source is gone, so a tab
+inside it follows instead of turning "unavailable". Checked: on Windows 11 a folder deletes fine while a watcher is
+open inside it (POSIX delete semantics), so no release is needed there.
+
+Also: CS8604 in `OpenContainingFolderAsync` (async probe lost the null-state annotation) fixed.
+
+Tests: `TagsAndAffectedTabsTests` (17: one save for 5,000 tags, rename/move/swap/case-only, folder contents follow,
+untagged move writes nothing, batch rename + undo report pairs, which tabs reload) and 2 in `QueuedMoveTests`
+(`MovedItems`); 213 pass. UI harness new modes: `targetrefresh` (copy with an offline tab and an unrelated tab open:
+destination selects the copy in ~330 ms, the others untouched; a move updates source and destination),
+`renamewatched` (taken name refused and the other tab keeps watching; rename with the other pane inside: it follows,
+tags kept, watching again) and `tagfollow` (400 tags = 1 save, queue move keeps tags and notes, batch rename dialog
+and undo with a tab inside a renamed folder); `movefallback` gained 2 checks (a tab inside a folder moved to another
+drive follows it; the source tab updates). All other modes pass. Harness pitfalls: the harness keeps tags in its own
+`bin\...\Data\item_metadata.json` (cleared by `ClearTags()`), and right after one run touches `\\192.0.2.1` Windows
+answers "not found" at once for a while instead of hanging 21 s, so run `offline` / `targetrefresh` apart.
+
 ## 2026-12-08 (later) — Same-drive moves rename, closing asks before cancelling copies, offline paths never freeze
 
 Items 1–3 of the improvement plan (review of 1.2.10).
