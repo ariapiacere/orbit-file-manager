@@ -62,6 +62,61 @@ public sealed record BatchRenamePlan(
 
 public sealed record RenamePair(string PreviousFullPath, string NewFullPath, bool IsDirectory);
 
+/// <summary>An item to rename, as listed: whether it is a folder comes from the listing, not from the disk.</summary>
+public sealed record RenameSource(string FullPath, bool IsDirectory);
+
+/// <summary>
+/// The names already in each folder of a batch, read once per folder and compared case-insensitively. A rename plan
+/// checks collisions against this instead of asking the disk once per item and per keystroke.
+/// </summary>
+public sealed class FolderNames
+{
+    private readonly Dictionary<string, HashSet<string>> _byFolder;
+
+    private FolderNames(Dictionary<string, HashSet<string>> byFolder) => _byFolder = byFolder;
+
+    /// <summary>How many folders were listed.</summary>
+    public int FolderCount => _byFolder.Count;
+
+    /// <summary>Lists each folder once. <paramref name="listNames"/> returns the names in a folder (default: the disk,
+    /// hidden and system entries included). A folder that cannot be listed counts as empty.</summary>
+    public static FolderNames Read(
+        IEnumerable<string> folders,
+        Func<string, IEnumerable<string>>? listNames = null,
+        CancellationToken cancellationToken = default)
+    {
+        listNames ??= ListNamesOnDisk;
+        var byFolder = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+        foreach (string folder in folders)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (byFolder.ContainsKey(folder))
+                continue;
+
+            var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                foreach (string name in listNames(folder))
+                    names.Add(name);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+            }
+            byFolder[folder] = names;
+        }
+        return new FolderNames(byFolder);
+    }
+
+    public bool Contains(string folder, string name) =>
+        _byFolder.TryGetValue(folder, out var names) && names.Contains(name);
+
+    private static IEnumerable<string> ListNamesOnDisk(string folder) =>
+        new System.IO.Enumeration.FileSystemEnumerable<string>(
+            folder,
+            (ref System.IO.Enumeration.FileSystemEntry entry) => entry.FileName.ToString(),
+            new EnumerationOptions { AttributesToSkip = 0, IgnoreInaccessible = true, RecurseSubdirectories = false });
+}
+
 public sealed class BatchRenameService
 {
     private static readonly TimeSpan RegexTimeout = TimeSpan.FromMilliseconds(250);
@@ -88,7 +143,25 @@ public sealed class BatchRenameService
         _logger = logger;
     }
 
+    /// <summary>Builds a plan for paths: checks which are folders and lists their folders once (tests and scripts).</summary>
     public BatchRenamePlan BuildPlan(IReadOnlyList<string> sourcePaths, BatchRenameOptions options)
+    {
+        var sources = sourcePaths
+            .Select(PathValidator.NormalizePath)
+            .Select(path => new RenameSource(path, Directory.Exists(path)))
+            .ToList();
+        return BuildPlan(sources, options, FolderNames.Read(sources.Select(s => ParentOf(s.FullPath))));
+    }
+
+    /// <summary>
+    /// Builds the plan without touching the disk: folder or file comes from <paramref name="sources"/> (full paths as
+    /// listed), names already taken from <paramref name="existing"/>. Cheap enough to run after every keystroke.
+    /// </summary>
+    public BatchRenamePlan BuildPlan(
+        IReadOnlyList<RenameSource> sources,
+        BatchRenameOptions options,
+        FolderNames existing,
+        CancellationToken cancellationToken = default)
     {
         Regex? compiledRegex = null;
         if (!string.IsNullOrEmpty(options.FindText) && options.UseRegex)
@@ -106,18 +179,21 @@ public sealed class BatchRenameService
             }
         }
 
-        var items = new List<BatchRenamePreviewItem>(sourcePaths.Count);
-        var sourceSet = new HashSet<string>(sourcePaths.Select(PathValidator.NormalizePath), StringComparer.OrdinalIgnoreCase);
+        var items = new List<BatchRenamePreviewItem>(sources.Count);
+        var sourceSet = new HashSet<string>(sources.Select(s => s.FullPath), StringComparer.OrdinalIgnoreCase);
 
         int currentNumber = options.NumberStart;
         int step = options.NumberStep == 0 ? 1 : options.NumberStep;
         int digits = Math.Clamp(options.NumberDigits, 1, 10);
 
-        foreach (string rawPath in sourcePaths)
+        foreach (var source in sources)
         {
-            string fullPath = PathValidator.NormalizePath(rawPath);
-            bool isDir = Directory.Exists(fullPath);
-            string parentDir = Path.GetDirectoryName(fullPath) ?? string.Empty;
+            if ((items.Count & 255) == 0)
+                cancellationToken.ThrowIfCancellationRequested();
+
+            string fullPath = source.FullPath;
+            bool isDir = source.IsDirectory;
+            string parentDir = ParentOf(fullPath);
             string originalName = Path.GetFileName(fullPath);
 
             bool splitExt = options.PreserveExtension && !isDir;
@@ -211,9 +287,10 @@ public sealed class BatchRenameService
             items.Add(previewItem);
         }
 
-        // Detect duplicate target paths inside the batch (case-insensitive per Windows NTFS rules)
+        // Duplicate targets inside the batch (case-insensitive per Windows NTFS rules). Valid names cannot end in a
+        // space or period, so the plain path compares like the normalized one.
         var targetGroups = items
-            .GroupBy(i => PathValidator.NormalizePath(i.TargetFullPath), StringComparer.OrdinalIgnoreCase)
+            .GroupBy(i => i.TargetFullPath, StringComparer.OrdinalIgnoreCase)
             .Where(g => g.Count() > 1);
 
         foreach (var dupGroup in targetGroups)
@@ -225,14 +302,13 @@ public sealed class BatchRenameService
             }
         }
 
-        // Detect collisions with existing files on disk outside the batch
+        // Collisions with names already in the folder that are not part of the batch
         foreach (var item in items)
         {
             if (item.HasError || !item.IsChanged)
                 continue;
 
-            string normalizedTarget = PathValidator.NormalizePath(item.TargetFullPath);
-            if (!sourceSet.Contains(normalizedTarget) && PathValidator.EntryExists(normalizedTarget))
+            if (!sourceSet.Contains(item.TargetFullPath) && existing.Contains(item.ParentDirectory, item.NewName))
             {
                 item.HasError = true;
                 item.StatusMessage = "Target name already exists in folder";
@@ -253,56 +329,109 @@ public sealed class BatchRenameService
             if (!plan.CanApply)
                 return (false, 0, "The rename plan contains unresolved validation conflicts or no changes.");
 
-            var toRename = plan.Items.Where(i => i.IsChanged).ToList();
-            var stagedMoves = new List<(BatchRenamePreviewItem Item, string TempPath)>(toRename.Count);
+            var pairs = plan.Items
+                .Where(i => i.IsChanged)
+                .Select(i => new RenamePair(i.OriginalFullPath, i.TargetFullPath, i.IsDirectory))
+                .ToList();
 
-            try
+            var (error, notRestored) = MoveInTwoSteps(pairs, ".orbit_ren_");
+            if (error is null)
             {
-                // Phase 1: Move all participating items to collision-free temporary sibling names
-                foreach (var item in toRename)
-                {
-                    string tempPath = Path.Combine(item.ParentDirectory, $".orbit_ren_{Guid.NewGuid():N}");
-                    MoveEntry(item.OriginalFullPath, tempPath, item.IsDirectory);
-                    stagedMoves.Add((item, tempPath));
-                }
-
-                // Phase 2: Move from temporary names to validated final target names
-                var completedPairs = new List<RenamePair>(stagedMoves.Count);
-                foreach (var (item, tempPath) in stagedMoves)
-                {
-                    MoveEntry(tempPath, item.TargetFullPath, item.IsDirectory);
-                    completedPairs.Add(new RenamePair(item.OriginalFullPath, item.TargetFullPath, item.IsDirectory));
-                }
-
                 lock (_undoStack)
                 {
-                    _undoStack.Push(completedPairs);
+                    _undoStack.Push(pairs);
                 }
-                LastRenamed = completedPairs;
-
-                _logger.Info("BatchRename", $"Successfully renamed {completedPairs.Count} items.");
-                return (true, completedPairs.Count, null);
+                LastRenamed = pairs;
+                _logger.Info("BatchRename", $"Successfully renamed {pairs.Count} items.");
+                return (true, pairs.Count, null);
             }
-            catch (Exception ex)
-            {
-                _logger.Error("BatchRename", "Batch rename failed; rolling back staged items.", ex);
 
-                // Roll back any items still sitting at their temporary path
-                for (int i = stagedMoves.Count - 1; i >= 0; i--)
-                {
-                    var (item, tempPath) = stagedMoves[i];
-                    try
-                    {
-                        if (PathValidator.EntryExists(tempPath) && !PathValidator.EntryExists(item.OriginalFullPath))
-                            MoveEntry(tempPath, item.OriginalFullPath, item.IsDirectory);
-                    }
-                    catch { }
-                }
-
-                return (false, 0, $"Batch rename aborted safely: {ex.Message}");
-            }
+            _logger.Error("BatchRename", $"Batch rename failed; {notRestored.Count} item(s) could not be restored.", error);
+            return (false, 0, $"Batch rename stopped: {error.Message} {DescribeRestore(notRestored)}");
         });
     }
+
+    /// <summary>
+    /// Renames in two steps, every entry to a temporary name and then every entry to its new name, so names can swap.
+    /// If any step fails, every entry gets its original name back, including the ones already renamed. Returns the
+    /// error, if any, and the original paths of entries that could not be restored.
+    /// </summary>
+    private static (Exception? Error, List<string> NotRestored) MoveInTwoSteps(IReadOnlyList<RenamePair> pairs, string tempPrefix)
+    {
+        var temps = new List<string?>(pairs.Count);
+        int finished = 0;
+        try
+        {
+            foreach (var pair in pairs)
+            {
+                string temp = Path.Combine(ParentOf(pair.PreviousFullPath), $"{tempPrefix}{Guid.NewGuid():N}");
+                MoveEntry(pair.PreviousFullPath, temp, pair.IsDirectory);
+                temps.Add(temp);
+            }
+
+            for (; finished < pairs.Count; finished++)
+                MoveEntry(temps[finished]!, pairs[finished].NewFullPath, pairs[finished].IsDirectory);
+
+            return (null, []);
+        }
+        catch (Exception ex)
+        {
+            var notRestored = new List<string>();
+
+            // Renamed entries go back to their temporary name first: a new name may be another entry's original name.
+            for (int i = finished - 1; i >= 0; i--)
+            {
+                try
+                {
+                    MoveEntry(pairs[i].NewFullPath, temps[i]!, pairs[i].IsDirectory);
+                }
+                catch
+                {
+                    notRestored.Add(pairs[i].PreviousFullPath);
+                    temps[i] = null;
+                }
+            }
+
+            for (int i = temps.Count - 1; i >= 0; i--)
+            {
+                if (temps[i] is not { } temp)
+                    continue;
+                try
+                {
+                    MoveEntry(temp, pairs[i].PreviousFullPath, pairs[i].IsDirectory);
+                }
+                catch
+                {
+                    notRestored.Add(pairs[i].PreviousFullPath);
+                }
+            }
+
+            return (ex, notRestored);
+        }
+    }
+
+    private static string? FindUndoBlocker(IReadOnlyList<RenamePair> batch)
+    {
+        var currentSet = new HashSet<string>(batch.Select(b => PathValidator.NormalizePath(b.NewFullPath)), StringComparer.OrdinalIgnoreCase);
+        foreach (var pair in batch)
+        {
+            if (!PathValidator.EntryExists(pair.NewFullPath))
+                return $"Cannot undo: '{Path.GetFileName(pair.NewFullPath)}' was moved or deleted externally.";
+
+            string origNorm = PathValidator.NormalizePath(pair.PreviousFullPath);
+            if (!currentSet.Contains(origNorm) && PathValidator.EntryExists(origNorm))
+                return $"Cannot undo: '{Path.GetFileName(pair.PreviousFullPath)}' now exists in the folder.";
+        }
+        return null;
+    }
+
+    private static string DescribeRestore(IReadOnlyList<string> notRestored) =>
+        notRestored.Count == 0
+            ? "Every item has its original name again."
+            : $"{notRestored.Count} item(s) could not get their original name back: " +
+              string.Join(", ", notRestored.Take(5).Select(Path.GetFileName)) + (notRestored.Count > 5 ? ", ..." : ".");
+
+    private static string ParentOf(string fullPath) => Path.GetDirectoryName(fullPath) ?? string.Empty;
 
     public Task<(bool Success, int RestoredCount, string? ErrorMessage)> UndoLastBatchRenameWrapperAsync() => UndoLastBatchAsync();
 
@@ -319,43 +448,36 @@ public sealed class BatchRenameService
                 batch = _undoStack.Pop();
             }
 
-            // Validate before mutating: every renamed item must still exist, and original slots must be free
-            var currentSet = new HashSet<string>(batch.Select(b => PathValidator.NormalizePath(b.NewFullPath)), StringComparer.OrdinalIgnoreCase);
-            foreach (var pair in batch)
+            // Validate before mutating: every renamed item must still exist, and original slots must be free.
+            // Nothing has changed if this fails, so the batch stays undoable once the folder is sorted out.
+            if (FindUndoBlocker(batch) is { } blocker)
             {
-                if (!PathValidator.EntryExists(pair.NewFullPath))
-                    return (false, 0, $"Cannot undo: '{Path.GetFileName(pair.NewFullPath)}' was moved or deleted externally.");
-
-                string origNorm = PathValidator.NormalizePath(pair.PreviousFullPath);
-                if (!currentSet.Contains(origNorm) && PathValidator.EntryExists(origNorm))
-                    return (false, 0, $"Cannot undo: '{Path.GetFileName(pair.PreviousFullPath)}' now exists in the folder.");
+                lock (_undoStack)
+                {
+                    _undoStack.Push(batch);
+                }
+                return (false, 0, blocker);
             }
 
-            var staged = new List<(RenamePair Pair, string TempPath)>(batch.Count);
-            try
+            var reverse = batch.Select(p => new RenamePair(p.NewFullPath, p.PreviousFullPath, p.IsDirectory)).ToList();
+            var (error, notRestored) = MoveInTwoSteps(reverse, ".orbit_undo_");
+            if (error is null)
             {
-                foreach (var pair in batch)
-                {
-                    string parent = Path.GetDirectoryName(pair.NewFullPath) ?? string.Empty;
-                    string tempPath = Path.Combine(parent, $".orbit_undo_{Guid.NewGuid():N}");
-                    MoveEntry(pair.NewFullPath, tempPath, pair.IsDirectory);
-                    staged.Add((pair, tempPath));
-                }
-
-                foreach (var (pair, tempPath) in staged)
-                {
-                    MoveEntry(tempPath, pair.PreviousFullPath, pair.IsDirectory);
-                }
-
                 _logger.Info("BatchRename", $"Undid batch rename of {batch.Count} items.");
-                LastRenamed = batch.Select(p => new RenamePair(p.NewFullPath, p.PreviousFullPath, p.IsDirectory)).ToList();
+                LastRenamed = reverse;
                 return (true, batch.Count, null);
             }
-            catch (Exception ex)
+
+            _logger.Error("BatchRename", $"Failed during batch rename undo; {notRestored.Count} item(s) could not be restored.", error);
+            if (notRestored.Count == 0)
             {
-                _logger.Error("BatchRename", "Failed during batch rename undo.", ex);
-                return (false, 0, $"Undo encountered an error: {ex.Message}");
+                // Nothing changed in the end: the undo can be tried again.
+                lock (_undoStack)
+                {
+                    _undoStack.Push(batch);
+                }
             }
+            return (false, 0, $"Undo stopped: {error.Message} {DescribeRestore(notRestored)}");
         });
     }
 

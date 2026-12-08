@@ -102,9 +102,9 @@ public sealed class WpfUserDialogService : IUserDialogService
         return saved;
     }
 
-    public int? ShowBatchRenameDialog(BatchRenameService renameService, IReadOnlyList<string> sourcePaths)
+    public int? ShowBatchRenameDialog(BatchRenameService renameService, IReadOnlyList<RenameSource> sources)
     {
-        var dialog = new BatchRenameDialog(renameService, sourcePaths, _themeService.CurrentTheme == AppThemeMode.Dark)
+        var dialog = new BatchRenameDialog(renameService, sources, _themeService.CurrentTheme == AppThemeMode.Dark)
         {
             Owner = GetActiveOwnerWindow()
         };

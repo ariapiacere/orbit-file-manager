@@ -45,6 +45,13 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
     private HashSet<string>? _activeCutPaths;
     private CancellationTokenSource? _previewCts;
+    private long _lastPreviewRequest;
+    private FileEntryItem? _previewLoadingItem;
+
+    /// <summary>When the selection moves again within <see cref="PreviewMovingWindow"/>, the preview waits this long for
+    /// it to settle, so holding an arrow key through a folder of photos decodes the one it stops on, not each one.</summary>
+    private static readonly TimeSpan PreviewSettleDelay = TimeSpan.FromMilliseconds(120);
+    private static readonly TimeSpan PreviewMovingWindow = TimeSpan.FromMilliseconds(250);
     private CancellationTokenSource? _operationCts;
     private CancellationTokenSource? _thumbnailsCts;
 
@@ -1561,7 +1568,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
             return;
 
         var items = ActiveTab.SelectedItems.Count > 0 ? ActiveTab.SelectedItems.ToList() : ActiveTab.DisplayedItems.ToList();
-        var targets = items.Select(i => i.FullPath).ToList();
+        var targets = items.Select(i => new RenameSource(i.FullPath, i.IsDirectory)).ToList();
 
         if (targets.Count == 0)
         {
@@ -2364,6 +2371,11 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
     private async Task RefreshPreviewAsync(FileEntryItem? selected)
     {
+        // A click is reported by the tab and by the list: the second request for the item already loading is the same
+        // request, not the selection moving on.
+        if (selected is not null && ShowPreviewPanel && _previewCts is not null && ReferenceEquals(selected, _previewLoadingItem))
+            return;
+
         // Clear (not just dispose) the previous source: leaving a disposed instance in the field made the
         // next selection and MainViewModel.Dispose() throw ObjectDisposedException.
         CancellationHelper.CancelAndClear(ref _previewCts);
@@ -2378,10 +2390,19 @@ public partial class MainViewModel : ObservableObject, IDisposable
             return;
         }
 
+        // A single click previews at once; a selection that is still moving waits until it stops.
+        long now = System.Diagnostics.Stopwatch.GetTimestamp();
+        bool selectionMoving = _lastPreviewRequest != 0 &&
+            System.Diagnostics.Stopwatch.GetElapsedTime(_lastPreviewRequest, now) < PreviewMovingWindow;
+        _lastPreviewRequest = now;
+
         var cts = CancellationHelper.Replace(ref _previewCts);
+        _previewLoadingItem = selected;
 
         try
         {
+            if (selectionMoving)
+                await Task.Delay(PreviewSettleDelay, cts.Token);
             var data = await _previewService.LoadPreviewAsync(selected, cts.Token);
             if (!cts.IsCancellationRequested)
             {
@@ -2401,7 +2422,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
         }
         finally
         {
-            CancellationHelper.Release(ref _previewCts, cts);
+            if (CancellationHelper.Release(ref _previewCts, cts))
+                _previewLoadingItem = null;
         }
     }
 

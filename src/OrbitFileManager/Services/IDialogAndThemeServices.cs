@@ -32,7 +32,7 @@ public interface IUserDialogService
 
     bool ShowSettingsDialog(AppSettings currentSettings, ShortcutService? shortcutService, AppPathsService paths);
 
-    int? ShowBatchRenameDialog(BatchRenameService renameService, IReadOnlyList<string> sourcePaths);
+    int? ShowBatchRenameDialog(BatchRenameService renameService, IReadOnlyList<RenameSource> sources);
 
     SearchRequest? ShowAdvancedSearchDialog(FileSearchService searchService, IReadOnlyList<string> defaultLocations, bool defaultHidden);
 

@@ -1,5 +1,66 @@
 # Engineering Handoff — Orbit File Manager (For Claude)
 
+## 2026-12-08 (night, after 1.3.1) — Batch rename stays responsive on big selections and never leaves names half-changed; preview decodes once
+
+Item 9 of the improvement plan. 1.3.1 is released; this is not.
+
+**What was wrong** (confirmed in code and in the harness, 1.3.1):
+- `BatchRenameDialog` rebuilt the whole plan on the UI thread on every keystroke, and `BuildPlan` asked the disk
+  per item: `Directory.Exists` for folder-or-file, `PathValidator.EntryExists` per changed target, plus several
+  `NormalizePath` calls (a `~` in a path makes that a disk read too). Typing into Prefix over 5,020 items stalled
+  the window up to 295 ms per key on a local disk; on a NAS each of those is a round trip.
+- If the second step of a rename failed (temp name → new name), the rollback only moved back items still at a
+  temp name: items already renamed kept their new names, and the message said "aborted safely".
+- Undo had no rollback at all, and a refused or failed undo had already popped the batch: it could not be retried.
+- Preview: every selection change started a load. Holding Down through 200 photos (6000×4000) decoded 77 of them,
+  each twice (`BitmapDecoder` with `OnLoad` decodes the full image just to read its size, then `BitmapImage`
+  decoded again at 1200 px), peaking at +241 MB.
+
+**Design**
+- `RenameSource(FullPath, IsDirectory)`: what to rename, as listed (`MainViewModel.OpenBatchRenameAsync` passes the
+  items' own `IsDirectory`). `FolderNames`: the names in each folder of the batch, read once per folder
+  (hidden/system included, `AttributesToSkip = 0`), case-insensitive. New `BuildPlan(sources, options,
+  existing, ct)` never touches the disk; the old `BuildPlan(paths, options)` remains for tests and builds both.
+  Targets compare as plain strings: `ValidateEntryName` already rejects names ending in a space or period.
+- `MoveInTwoSteps(pairs, tempPrefix)`, shared by rename and undo: all to temp names, then all to new names. On any
+  failure, renamed entries go back to their temp name first (a new name can be another entry's original name),
+  then every temp goes back to its original. Returns the error and what could not be restored; the message says
+  "Every item has its original name again." or lists the ones that did not.
+- Undo: a refused undo (an old name is taken again, or a renamed item is gone) and a failed undo that restored
+  everything push the batch back, so Ctrl+Z works once the folder is sorted out.
+- `BatchRenameDialog`: changes restart a 150 ms `DispatcherTimer`; the plan is built with `Task.Run` (cancelled by
+  the next change) against `FolderNames` read once in the background when the dialog opens. Apply reads the
+  folders again and plans the current rules before renaming, so a stale preview or a file that appeared since
+  cannot slip through. `IUserDialogService.ShowBatchRenameDialog` now takes `IReadOnlyList<RenameSource>`.
+- Preview: `RefreshPreviewAsync` loads at once when the selection was still for ≥250 ms; while it keeps moving it
+  waits 120 ms for it to settle (cancelled by the next move). A click is reported twice (the tab's `SelectedItem`
+  and `NotifyActiveSelectionChanged` from the list): a request for the item already loading is ignored, otherwise
+  the second report would count as movement and delay every click. `PreviewService` decodes one image at a time
+  (`SemaphoreSlim`; a decode cannot stop halfway, so abandoned ones would pile up) and reads the size from the
+  header (`DelayCreation` + `BitmapCacheOption.None`), then decodes once, straight to 1,200 px wide.
+
+Measured in the real app (harness):
+
+| | 1.3.1 | Now |
+|---|---|---|
+| Batch rename 5,020 items: longest stall while typing 10 keys at 80 ms | 295 ms | 15 ms |
+| first preview after the dialog opens | 183 ms | 82 ms |
+| last key → final preview | 94 ms | 172 ms (150 ms wait + build, off the UI thread) |
+| Hold Down through 200 JPEGs 6000×4000: previews decoded | 77 | 1–2 (the last; the first press previews at once) |
+| peak memory during it | +241 MB | +14–27 MB |
+| last key → its preview | 0 ms (already loaded) | 110–123 ms |
+| one key press after a pause → its preview | not measured | 61–63 ms |
+
+Tests: `RenameAndPreviewSpeedTests` (5): a 5,001-item plan lists its folder once and needs no disk, a name already
+in the folder is a clash, another batch item's name is not; `FolderNames` sees hidden files; a rename whose second
+step fails after two items puts all three names back; undo refused keeps the batch, undo failing halfway (file held
+open) puts names back and can be retried; a 4800×3200 JPEG previews as a 1200×800 bitmap reporting 4800×3200 and
+leaves the file unlocked. 229 pass. Harness: new modes `renameperf` (5,000 files + 20 folders in
+`%TEMP%\orbit-big`) and `previewperf` (200 JPEGs), both in `runall.sh`; full regression passes. `runall.sh` now
+deletes the harness's own `Data\sessions.json` before `targetrefresh`: tabs restored from earlier runs (16 of them,
+some on the offline test share) made its "offline tab is still waiting" setup check fail at random; from an empty
+session it passed 3 of 3.
+
 ## 2026-12-08 (late night) — Each search tab runs its own search; Delete works during a search; search no longer freezes the window
 
 Item 5 of the improvement plan, plus the search-session slice of item 10. 1.3.0 is released; this is not.

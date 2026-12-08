@@ -15,6 +15,9 @@ public sealed class PreviewService
     private const int MaxTextPreviewBytes = 64 * 1024;
     private const long MaxImageFileBytes = 50L * 1024 * 1024;
 
+    /// <summary>Images wider than this are decoded straight to this width: the preview panel never shows more.</summary>
+    private const int MaxPreviewImageWidth = 1200;
+
     private static readonly HashSet<string> ImageExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
         ".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".tiff", ".tif", ".ico"
@@ -38,6 +41,10 @@ public sealed class PreviewService
     };
 
     private readonly ShellIntegrationService _shell;
+
+    /// <summary>One image decode at a time: a decode cannot be stopped halfway, so previews the user has already
+    /// moved past would otherwise pile up on the thread pool, each holding a full-size bitmap.</summary>
+    private readonly SemaphoreSlim _imageDecodeGate = new(1, 1);
 
     public PreviewService(ShellIntegrationService shell)
     {
@@ -102,8 +109,18 @@ public sealed class PreviewService
                 // 1. Images
                 if (ImageExtensions.Contains(item.Extension) && length > 0 && length <= MaxImageFileBytes)
                 {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    var (bmp, width, height) = TryLoadNonLockingBitmap(fileInfo.FullName);
+                    _imageDecodeGate.Wait(cancellationToken);
+                    (BitmapSource? bmp, int width, int height) image;
+                    try
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        image = TryLoadNonLockingBitmap(fileInfo.FullName);
+                    }
+                    finally
+                    {
+                        _imageDecodeGate.Release();
+                    }
+                    var (bmp, width, height) = image;
                     if (bmp is not null)
                     {
                         return new FilePreviewData
@@ -378,34 +395,35 @@ public sealed class PreviewService
         return "Raw Binary";
     }
 
+    /// <summary>
+    /// Reads the image size from its header, then decodes it once, straight to at most
+    /// <see cref="MaxPreviewImageWidth"/> pixels wide. Returns the bitmap and the image's real size. The file is not
+    /// locked afterwards.
+    /// </summary>
     private static (BitmapSource? Bitmap, int Width, int Height) TryLoadNonLockingBitmap(string filePath)
     {
         try
         {
             using var stream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            var decoder = BitmapDecoder.Create(stream, BitmapCreateOptions.IgnoreColorProfile, BitmapCacheOption.OnLoad);
-            if (decoder.Frames.Count == 0)
+
+            // No pixels are decoded here: DelayCreation with no cache only reads what the frame header says.
+            var header = BitmapDecoder.Create(stream, BitmapCreateOptions.IgnoreColorProfile | BitmapCreateOptions.DelayCreation, BitmapCacheOption.None);
+            if (header.Frames.Count == 0)
                 return (null, 0, 0);
+            int origWidth = header.Frames[0].PixelWidth;
+            int origHeight = header.Frames[0].PixelHeight;
 
-            BitmapFrame frame = decoder.Frames[0];
-            int origWidth = frame.PixelWidth;
-            int origHeight = frame.PixelHeight;
-
-            if (origWidth > 1200)
-            {
-                stream.Position = 0;
-                var scaled = new BitmapImage();
-                scaled.BeginInit();
-                scaled.CacheOption = BitmapCacheOption.OnLoad;
-                scaled.DecodePixelWidth = 1200;
-                scaled.StreamSource = stream;
-                scaled.EndInit();
-                scaled.Freeze();
-                return (scaled, origWidth, origHeight);
-            }
-
-            frame.Freeze();
-            return (frame, origWidth, origHeight);
+            stream.Position = 0;
+            var image = new BitmapImage();
+            image.BeginInit();
+            image.CreateOptions = BitmapCreateOptions.IgnoreColorProfile;
+            image.CacheOption = BitmapCacheOption.OnLoad;
+            if (origWidth > MaxPreviewImageWidth)
+                image.DecodePixelWidth = MaxPreviewImageWidth;
+            image.StreamSource = stream;
+            image.EndInit();
+            image.Freeze();
+            return (image, origWidth, origHeight);
         }
         catch
         {
