@@ -39,9 +39,11 @@ public sealed class HistoryFilterClipboardIconTests : IDisposable
     private BrowserTabViewModel NewTab() => new(_browser, _settings, BrowserViewMode.Details);
 
     // ─── Back / Forward ─────────────────────────────────────────────────────
+    // The tab is used on the UI thread only; these run the same way (see UiThreadContext).
+
 
     [Fact]
-    public async Task BackToAFolderThatCannotOpenKeepsTheHistory()
+    public void BackToAFolderThatCannotOpenKeepsTheHistory() => UiThreadContext.Run(async () =>
     {
         string a = Folder("A"), b = Folder("B"), c = Folder("C");
         using var tab = NewTab();
@@ -70,10 +72,10 @@ public sealed class HistoryFilterClipboardIconTests : IDisposable
         await tab.GoForwardAsync();
         Assert.Equal(c, tab.CurrentPath);
         Assert.False(tab.CanGoForward);
-    }
+    });
 
     [Fact]
-    public async Task ForwardToAFolderThatCannotOpenKeepsTheHistory()
+    public void ForwardToAFolderThatCannotOpenKeepsTheHistory() => UiThreadContext.Run(async () =>
     {
         string a = Folder("A"), b = Folder("B");
         using var tab = NewTab();
@@ -93,10 +95,10 @@ public sealed class HistoryFilterClipboardIconTests : IDisposable
         Assert.Equal(b, tab.CurrentPath);
         Assert.True(tab.CanGoBack);
         Assert.False(tab.CanGoForward);
-    }
+    });
 
     [Fact]
-    public async Task TwoQuickBackPressesGoBackTwoFolders()
+    public void TwoQuickBackPressesGoBackTwoFolders() => UiThreadContext.Run(async () =>
     {
         string a = Folder("A"), b = Folder("B"), c = Folder("C");
         using var tab = NewTab();
@@ -116,10 +118,10 @@ public sealed class HistoryFilterClipboardIconTests : IDisposable
         await tab.GoForwardAsync();
         Assert.Equal(c, tab.CurrentPath);
         Assert.False(tab.CanGoForward);
-    }
+    });
 
     [Fact]
-    public async Task OpeningAnotherFolderWhileBackLoadsKeepsTheWholeHistory()
+    public void OpeningAnotherFolderWhileBackLoadsKeepsTheWholeHistory() => UiThreadContext.Run(async () =>
     {
         string a = Folder("A"), b = Folder("B"), c = Folder("C"), d = Folder("D");
         using var tab = NewTab();
@@ -139,10 +141,10 @@ public sealed class HistoryFilterClipboardIconTests : IDisposable
         Assert.Equal(b, tab.CurrentPath);
         await tab.GoBackAsync();
         Assert.Equal(a, tab.CurrentPath);
-    }
+    });
 
     [Fact]
-    public async Task SessionSavedWhileBackLoadsHoldsTheHistoryOfTheFolderOnScreen()
+    public void SessionSavedWhileBackLoadsHoldsTheHistoryOfTheFolderOnScreen() => UiThreadContext.Run(async () =>
     {
         string a = Folder("A"), b = Folder("B"), c = Folder("C");
         using var tab = NewTab();
@@ -158,12 +160,12 @@ public sealed class HistoryFilterClipboardIconTests : IDisposable
         Assert.Equal(c, state.Path);
         Assert.Equal(new[] { a, b }, state.BackHistory);
         Assert.Null(state.ForwardHistory);
-    }
+    });
 
     // ─── Quick filter ───────────────────────────────────────────────────────
 
     [Fact]
-    public async Task QuickFilterClearsWhenAnotherFolderOpensButNotOnRefresh()
+    public void QuickFilterClearsWhenAnotherFolderOpensButNotOnRefresh() => UiThreadContext.Run(async () =>
     {
         string a = Folder("A"), b = Folder("B");
         File.WriteAllText(Path.Combine(a, "shot_1.png"), "1");
@@ -190,7 +192,7 @@ public sealed class HistoryFilterClipboardIconTests : IDisposable
         await tab.GoBackAsync();
         Assert.Equal(string.Empty, tab.QuickFilterText);
         Assert.Equal(3, tab.DisplayedItemCount);
-    }
+    });
 
     // ─── Cut and paste ──────────────────────────────────────────────────────
 

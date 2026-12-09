@@ -52,7 +52,11 @@ Tests: `HistoryFilterClipboardIconTests` (11):
 - `SourcesNotDone`, `SamePathSet`, LRU order and concurrency.
 - Ten program icons through a cache of 4 leave the type and folder icons cached.
 
-The six tab tests fail against the 1.3.3 `BrowserTabViewModel`. 246 tests pass. Harness: new mode `smallfixes`
+The six tab tests fail against the 1.3.3 `BrowserTabViewModel`. They run on one thread (`UiThreadContext` in the
+tests), as the tab does in the app. Under xUnit's own context, awaits resume on several pool threads at once, and
+the two-quick-Back test failed once in the first `release.ps1` run. The first press's load finished on another
+thread while the second press was still moving the history, leaving Forward as [C, C]. That interleaving cannot
+happen on the UI thread. 246 tests pass (5 full Release runs in a row). Harness: new mode `smallfixes`
 (17 checks, second in `runall.sh`):
 - F5, Backspace and Enter come back handled from the raise itself.
 - A move held at a name clash keeps the cut on the clipboard, and a second Ctrl+V is refused.
