@@ -71,6 +71,16 @@ public static class PathValidator
         }
     }
 
+    /// <summary>True when both lists name the same items, in any order.</summary>
+    public static bool SamePathSet(IReadOnlyCollection<string> pathsA, IReadOnlyCollection<string> pathsB)
+    {
+        if (pathsA.Count != pathsB.Count)
+            return false;
+
+        var set = new HashSet<string>(pathsA.Select(NormalizePath), StringComparer.OrdinalIgnoreCase);
+        return set.SetEquals(pathsB.Select(NormalizePath));
+    }
+
     public static bool PathsEqual(string? pathA, string? pathB)
     {
         if (string.IsNullOrWhiteSpace(pathA) || string.IsNullOrWhiteSpace(pathB))

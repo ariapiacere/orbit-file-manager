@@ -44,6 +44,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     private readonly StructuredLogger _logger;
 
     private HashSet<string>? _activeCutPaths;
+    private readonly List<FileOperationJob> _cutPastesRunning = []; // UI thread only
     private CancellationTokenSource? _previewCts;
     private long _lastPreviewRequest;
     private FileEntryItem? _previewLoadingItem;
@@ -1702,14 +1703,63 @@ public partial class MainViewModel : ObservableObject, IDisposable
             return;
         }
 
-        QueueTransfer(paths, destination, isMove: isCut);
+        if (isCut && _cutPastesRunning.Any(running => PathValidator.SamePathSet(running.SourcePaths, paths)))
+        {
+            StatusMessage = "Nothing pasted. Those items are already being moved.";
+            return;
+        }
+
+        var job = QueueTransfer(paths, destination, isMove: isCut);
 
         if (isCut)
         {
-            // Best effort: a busy clipboard only means the cut files stay listed there.
-            await ClipboardAccess.TryRunAsync(Clipboard.Clear);
-            _activeCutPaths = null;
-            UpdateCutVisualsAcrossTabs();
+            // Like Explorer, the paste uses the cut up, but only once the move has finished: if it fails or is
+            // cancelled, what is left stays cut and can be pasted again.
+            _cutPastesRunning.Add(job);
+            _ = ReleaseCutAfterMoveAsync(job, _activeCutPaths);
+        }
+    }
+
+    /// <summary>
+    /// After the move a cut was pasted into: clears the cut from the clipboard, or keeps just the items that did not
+    /// move. A clipboard that something else was cut or copied to in the meantime is left alone. UI thread.
+    /// </summary>
+    private async Task ReleaseCutAfterMoveAsync(FileOperationJob job, HashSet<string>? cutShown)
+    {
+        try
+        {
+            await job.Finished;
+            IReadOnlyList<string> notDone = job.SourcesNotDone;
+            List<string> left = notDone.Count == 0
+                ? []
+                : await Task.Run(() => notDone.Where(p => File.Exists(p) || Directory.Exists(p)).ToList());
+
+            var (clipboardPaths, clipboardIsCut, busy) = await _fileOperationService.GetClipboardFilesAsync();
+            bool stillThisCut = !busy && clipboardIsCut && PathValidator.SamePathSet(clipboardPaths, job.SourcePaths);
+            if (stillThisCut)
+            {
+                // Best effort: a busy clipboard only means the cut files stay listed there.
+                if (left.Count == 0)
+                    await ClipboardAccess.TryRunAsync(Clipboard.Clear);
+                else
+                    await _fileOperationService.SetClipboardFilesAsync(left, isCut: true);
+            }
+
+            if (ReferenceEquals(_activeCutPaths, cutShown))
+            {
+                _activeCutPaths = stillThisCut && left.Count > 0
+                    ? new HashSet<string>(left, StringComparer.OrdinalIgnoreCase)
+                    : null;
+                UpdateCutVisualsAcrossTabs();
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.Warn("Clipboard", "Could not update the clipboard after a cut and paste.", ex);
+        }
+        finally
+        {
+            _cutPastesRunning.Remove(job);
         }
     }
 

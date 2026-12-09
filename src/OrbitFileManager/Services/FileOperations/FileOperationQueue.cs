@@ -109,6 +109,13 @@ public partial class FileOperationJob : ObservableObject
                 .Select(o => (o.Key, o.Value.Target!)).ToList()
             : [];
 
+    /// <summary>
+    /// Source items this job did not deal with: they failed, or it stopped before reaching them. Skipped items count
+    /// as dealt with. Read on the UI thread once <see cref="Finished"/> has completed.
+    /// </summary>
+    public IReadOnlyList<string> SourcesNotDone =>
+        SourcePaths.Where(p => !_outcomes.TryGetValue(p, out var o) || o.Outcome == JobItemOutcome.Failed).ToList();
+
     /// <summary>Hover text for the queue row: where from, where to, and every item with what happened to it.</summary>
     public string ItemsToolTip
     {

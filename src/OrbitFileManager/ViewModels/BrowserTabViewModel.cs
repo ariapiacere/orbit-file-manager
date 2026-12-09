@@ -21,6 +21,12 @@ public partial class BrowserTabViewModel : ObservableObject, IDisposable
     private readonly Stack<string> _backHistory = new();
     private readonly Stack<string> _forwardHistory = new();
 
+    // A Back/Forward step moves the history at once, so pressing Back twice quickly goes back two folders. Until the
+    // folder it leads to has loaded, these hold the history as it was for the folder still on screen (restored if
+    // the load fails or something else is opened instead) and the folder the step is heading for.
+    private (string[] Back, string[] Forward)? _historyBeforeStep;
+    private string? _historyStepTarget;
+
     private List<FileEntryItem> _allItems = [];
     private CancellationTokenSource? _loadCts;
     private string? _loadingPath;
@@ -189,9 +195,13 @@ public partial class BrowserTabViewModel : ObservableObject, IDisposable
     /// <summary>From this many items on, the quick filter waits for a pause in typing.</summary>
     public const int DeferQuickFilterFromItems = 3000;
     private DispatcherTimer? _quickFilterTimer;
+    private bool _skipQuickFilterPass;
 
     partial void OnQuickFilterTextChanged(string value)
     {
+        if (_skipQuickFilterPass)
+            return;
+
         // Each pass re-lists the whole folder (about 0.15 s for 15,000 files), which made every keystroke lag in a big
         // folder. There the filter runs once typing pauses; clearing it is a single action and runs at once.
         if (_allItems.Count >= DeferQuickFilterFromItems && !string.IsNullOrEmpty(value) &&
@@ -209,6 +219,27 @@ public partial class BrowserTabViewModel : ObservableObject, IDisposable
         }
 
         ApplyFilterAndSort();
+    }
+
+    /// <summary>
+    /// Another folder opened: a filter typed for the old one would hide most of the new one, so it looked empty.
+    /// Cleared without a pass of its own; the caller lists the new folder next.
+    /// </summary>
+    private void ClearQuickFilterForNewFolder()
+    {
+        _quickFilterTimer?.Stop();
+        if (string.IsNullOrEmpty(QuickFilterText))
+            return;
+
+        _skipQuickFilterPass = true;
+        try
+        {
+            QuickFilterText = string.Empty;
+        }
+        finally
+        {
+            _skipQuickFilterPass = false;
+        }
     }
 
     partial void OnGroupByTypeChanged(bool value)
@@ -315,7 +346,10 @@ public partial class BrowserTabViewModel : ObservableObject, IDisposable
     {
         string normalized = PathValidator.NormalizePath(targetPath);
         if (string.IsNullOrWhiteSpace(normalized))
+        {
+            SettleHistoryStep(openedFolder: null);
             return false;
+        }
 
         AbandonSearch();
         IsSearchTab = false;
@@ -357,9 +391,11 @@ public partial class BrowserTabViewModel : ObservableObject, IDisposable
 
                 if (PathValidator.PathsEqual(CurrentPath, normalized))
                     IsUnavailable = true;
+                SettleHistoryStep(openedFolder: null); // Back/Forward stays where it was, so the step can be tried again
                 return false;
             }
 
+            SettleHistoryStep(openedFolder: recordHistory ? null : result.NormalizedPath);
             if (recordHistory && !string.IsNullOrEmpty(previousPath) && !isSamePath)
             {
                 _backHistory.Push(previousPath);
@@ -378,6 +414,8 @@ public partial class BrowserTabViewModel : ObservableObject, IDisposable
 
             _allItems = result.Items.ToList();
             TotalItemCount = _allItems.Count;
+            if (!isSamePath)
+                ClearQuickFilterForNewFolder();
 
             ApplyFilterAndSort(selectPathsAfterLoad);
             ApplyCollectionGrouping();
@@ -453,30 +491,54 @@ public partial class BrowserTabViewModel : ObservableObject, IDisposable
         return paths;
     }
 
-    public async Task GoBackAsync()
+    public Task GoBackAsync() => StepHistoryAsync(_backHistory, _forwardHistory);
+
+    public Task GoForwardAsync() => StepHistoryAsync(_forwardHistory, _backHistory);
+
+    private async Task StepHistoryAsync(Stack<string> stepFrom, Stack<string> stepTo)
     {
-        if (_backHistory.Count == 0)
+        if (stepFrom.Count == 0)
             return;
 
-        string target = _backHistory.Pop();
-        if (!string.IsNullOrEmpty(CurrentPath))
-            _forwardHistory.Push(CurrentPath);
+        // A step taken while another is still loading starts from that step's folder, not the one on screen.
+        _historyBeforeStep ??= (_backHistory.ToArray(), _forwardHistory.ToArray());
+        string? here = _historyStepTarget ?? (string.IsNullOrEmpty(CurrentPath) ? null : CurrentPath);
+        string target = stepFrom.Pop();
+        if (here is not null)
+            stepTo.Push(here);
+        _historyStepTarget = target;
 
         UpdateNavigationCapabilities();
         await NavigateAsync(target, recordHistory: false);
     }
 
-    public async Task GoForwardAsync()
+    /// <summary>
+    /// Called when a load finishes (not when a newer one replaced it). Keeps a pending Back/Forward step if its folder
+    /// is what opened; otherwise (the load failed, or another folder was opened instead) the history goes back to how
+    /// it was for the folder on screen.
+    /// </summary>
+    private void SettleHistoryStep(string? openedFolder)
     {
-        if (_forwardHistory.Count == 0)
+        if (_historyBeforeStep is not { } before)
             return;
 
-        string target = _forwardHistory.Pop();
-        if (!string.IsNullOrEmpty(CurrentPath))
-            _backHistory.Push(CurrentPath);
+        if (openedFolder is null || !PathValidator.PathsEqual(openedFolder, _historyStepTarget))
+        {
+            RestoreStack(_backHistory, before.Back);
+            RestoreStack(_forwardHistory, before.Forward);
+        }
 
+        _historyBeforeStep = null;
+        _historyStepTarget = null;
         UpdateNavigationCapabilities();
-        await NavigateAsync(target, recordHistory: false);
+    }
+
+    /// <param name="newestFirst">A stack's contents in enumeration order (what <c>ToArray</c> gives).</param>
+    private static void RestoreStack(Stack<string> stack, string[] newestFirst)
+    {
+        stack.Clear();
+        for (int i = newestFirst.Length - 1; i >= 0; i--)
+            stack.Push(newestFirst[i]);
     }
 
     public async Task GoUpAsync()
@@ -590,10 +652,14 @@ public partial class BrowserTabViewModel : ObservableObject, IDisposable
             // Until the restored folder has loaded (or while it is unavailable) keep the saved selection.
             SelectedPath = SelectedItem?.FullPath ?? (loaded && !IsUnavailable ? null : _sessionSelectPath),
             // Stacks enumerate newest first; saved oldest first so pushing them back in order rebuilds them.
-            BackHistory = _backHistory.Count == 0 ? null : _backHistory.Take(MaxSavedHistoryEntries).Reverse().ToList(),
-            ForwardHistory = _forwardHistory.Count == 0 ? null : _forwardHistory.Take(MaxSavedHistoryEntries).Reverse().ToList()
+            // While a Back/Forward step is loading, the history saved is the one for the folder on screen.
+            BackHistory = SavedHistory(_historyBeforeStep?.Back ?? _backHistory.ToArray()),
+            ForwardHistory = SavedHistory(_historyBeforeStep?.Forward ?? _forwardHistory.ToArray())
         };
     }
+
+    private static List<string>? SavedHistory(string[] newestFirst) =>
+        newestFirst.Length == 0 ? null : newestFirst.Take(MaxSavedHistoryEntries).Reverse().ToList();
 
     /// <summary>
     /// Sets up a tab from a saved session before its folder is loaded: title, address and breadcrumbs show the saved
@@ -671,6 +737,8 @@ public partial class BrowserTabViewModel : ObservableObject, IDisposable
         SortDescending = state.SortDescending;
         GroupByType = state.GroupByType;
 
+        _historyBeforeStep = null;
+        _historyStepTarget = null;
         _backHistory.Clear();
         foreach (string path in state.BackHistory ?? [])
         {

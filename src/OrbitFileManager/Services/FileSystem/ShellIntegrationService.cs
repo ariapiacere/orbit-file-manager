@@ -1,5 +1,4 @@
 using OrbitFileManager.Utilities;
-using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -23,7 +22,23 @@ public sealed class ShellIntegrationService
 
     private const uint SEE_MASK_INVOKEIDLIST = 0x0000000C;
 
-    private readonly ConcurrentDictionary<string, (ImageSource? Icon, string TypeName)> _cache = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>Most .exe, .ico and .lnk files whose own icons are kept.</summary>
+    public const int DefaultFileIconCacheCapacity = 2048;
+    private const int TypeIconCacheCapacity = 4096;
+
+    // Icons shared by every file of a type, by folders and by drives: there are few of them, and they are used all
+    // the time. They used to share one cache with the per-file icons, which was emptied whenever it reached 2,048,
+    // so a folder of thousands of programs or shortcuts threw every icon away again and again.
+    private readonly LruCache<string, (ImageSource? Icon, string TypeName)> _typeIcons =
+        new(TypeIconCacheCapacity, StringComparer.OrdinalIgnoreCase);
+
+    // Each .exe, .ico and .lnk file has its own icon; when full, the one used least recently goes.
+    private readonly LruCache<string, (ImageSource? Icon, string TypeName)> _fileIcons;
+
+    public ShellIntegrationService(int fileIconCacheCapacity = DefaultFileIconCacheCapacity)
+    {
+        _fileIcons = new(fileIconCacheCapacity, StringComparer.OrdinalIgnoreCase);
+    }
 
     public (ImageSource? Icon, string TypeName) GetEntryMetadata(
         string fullPath,
@@ -37,33 +52,31 @@ public sealed class ShellIntegrationService
              string.Equals(extension, ".lnk", StringComparison.OrdinalIgnoreCase));
 
         bool isUnc = fullPath.StartsWith(@"\\", StringComparison.Ordinal);
+        bool ownIcon = isPerFileIconExtension && !isUnc;
 
         string cacheKey = isDirectory
             ? (largeIcon ? "__DIR_LARGE__" : "__DIR_SMALL__")
-            : isPerFileIconExtension && !isUnc
+            : ownIcon
                 ? $"{(largeIcon ? "L" : "S")}|PATH|{fullPath}"
                 : $"{(largeIcon ? "L" : "S")}|EXT|{(string.IsNullOrEmpty(extension) ? "__NOEXT__" : extension)}";
 
-        if (_cache.TryGetValue(cacheKey, out var cached))
+        var cache = ownIcon ? _fileIcons : _typeIcons;
+        if (cache.TryGetValue(cacheKey, out var cached))
             return cached;
 
-        // Bound cache growth for huge diverse directories
-        if (_cache.Count > 2048)
-            _cache.Clear();
-
-        var resolved = QueryShellInfo(fullPath, extension, isDirectory, largeIcon, useRealPath: isPerFileIconExtension && !isUnc);
-        _cache[cacheKey] = resolved;
+        var resolved = QueryShellInfo(fullPath, extension, isDirectory, largeIcon, useRealPath: ownIcon);
+        cache.Set(cacheKey, resolved);
         return resolved;
     }
 
     public ImageSource? GetDriveIcon(string rootPath)
     {
         string key = $"DRIVE|{rootPath}";
-        if (_cache.TryGetValue(key, out var cached))
+        if (_typeIcons.TryGetValue(key, out var cached))
             return cached.Icon;
 
         var info = QueryShellInfo(rootPath, string.Empty, isDirectory: true, largeIcon: false, useRealPath: !rootPath.StartsWith(@"\\", StringComparison.Ordinal));
-        _cache[key] = info;
+        _typeIcons.Set(key, info);
         return info.Icon;
     }
 

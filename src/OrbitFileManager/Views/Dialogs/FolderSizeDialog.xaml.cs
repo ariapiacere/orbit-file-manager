@@ -36,8 +36,8 @@ public partial class FolderSizeDialog : Window
     {
         if (e.Key == Key.Enter)
         {
+            e.Handled = true; // before the await, or Enter keeps routing while the scan runs
             await AnalyzeTargetAsync(FolderPathBox.Text);
-            e.Handled = true;
         }
     }
 

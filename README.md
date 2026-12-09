@@ -110,15 +110,15 @@ Shortcuts marked *(Customizable)* can be rebound in **Settings → Keyboard Shor
 | `Ctrl+W` / Middle-Click Tab | Close Active Tab *(Customizable)* |
 | `Ctrl+Shift+T` | Reopen Closed Tab *(Customizable)* |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / Previous Tab |
-| `Alt+Left` / `Alt+Right` / `Alt+Up` | Back / Forward / Parent Folder |
+| `Alt+Left` / `Alt+Right` / `Alt+Up` | Back / Forward / Parent Folder (a folder that cannot open keeps its place in the history, so you can try again) |
 | `Ctrl+L` / `Alt+D` | Edit Address Bar |
-| `Ctrl+F` | Focus Quick Filter *(Customizable)* |
+| `Ctrl+F` | Focus Quick Filter *(Customizable)*; the filter clears when another folder opens |
 | `Ctrl+Shift+F` | Open Advanced Search Dialog *(Customizable)* |
 | `Ctrl+Shift+D` | Toggle Dual-Pane Mode *(Customizable)* |
 | `F6` | Switch Active Pane *(Customizable)* |
 | `F2` / `Ctrl+M` | Rename Item / Batch Rename Tool *(Customizable)* |
 | `Ctrl+Z` | Undo Last Batch Rename |
-| `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copy / Cut / Paste (Windows Explorer compatible) |
+| `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copy / Cut / Paste (Windows Explorer compatible). A cut leaves the clipboard once its move is done; anything that could not move stays cut, so you can paste it again |
 | Type a name / repeat its first character | Jump to a matching file or folder / cycle matches (all view modes) |
 | `Ctrl+Shift+C` | Copy Full Path(s) |
 | `Delete` / `Shift+Delete` | Recycle Bin / Permanent Delete |

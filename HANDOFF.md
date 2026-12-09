@@ -1,5 +1,71 @@
 # Engineering Handoff — Orbit File Manager (For Claude)
 
+## 2026-12-09 (after 1.3.3) — Five small fixes: Back/Forward history, keys, cut and paste, quick filter, icon cache
+
+Found during the improvement-plan survey. 1.3.3 is released; this is not.
+
+**What was wrong** (all confirmed in code; the harness checks below fail on 1.3.3):
+1. **Back/Forward lost history.** `GoBackAsync`/`GoForwardAsync` popped the target and pushed the current folder
+   before loading. If the folder could not open (deleted, share offline) the tab stayed where it was, but the entry
+   was gone and Forward pointed at the folder on screen. Two quick Back presses also lost a folder: the second
+   started from the folder still on screen, so Forward got it twice and the first target vanished.
+2. **Keys marked handled too late.** `Window_PreviewKeyDown` set `e.Handled = true` after `await` for F2, Delete,
+   Enter, Backspace, F5, Ctrl+N, Ctrl+Shift+N, Shift+Delete, Alt+Left/Right/Up, Ctrl+Z and every custom shortcut.
+   Once an async handler yields, the key routes on at once, unhandled, to the focused list or tree. The Folder Size
+   dialog's path box had the same bug with Enter.
+3. **Cut and paste cleared the clipboard at once.** `PasteAsync` queued the move and then cleared the clipboard
+   and the cut marks. If the move failed or was cancelled, the cut was gone.
+4. **Quick filter stayed across folders.** A filter typed in one folder applied to the next, which often looked
+   empty.
+5. **Icon cache emptied itself.** `ShellIntegrationService` kept type icons and per-file icons (.exe/.ico/.lnk) in
+   one dictionary and called `Clear()` at 2,048 entries, so a folder of thousands of programs or shortcuts threw
+   every icon away again and again.
+
+**Design**
+1. `BrowserTabViewModel.StepHistoryAsync` still moves the stacks at once, so repeated Back walks back. While the
+   step loads, `_historyBeforeStep` holds the stacks as they were for the folder on screen, and
+   `_historyStepTarget` holds the folder the step is heading for. The next step starts from `_historyStepTarget`.
+   `SettleHistoryStep` runs when a load finishes, but not when a newer load replaced it. If the step's folder
+   opened, the history is kept; otherwise it is restored. That covers a failed load, another folder opened from
+   the list, and F5. A session saved meanwhile stores the restored history, and a session restore drops the
+   pending step.
+2. Every case now sets `e.Handled = true` before its first await. A custom shortcut counts as handled when
+   `Enum.IsDefined`, and `ExecuteShortcutActionAsync` returns `Task`.
+3. `PasteAsync` keeps the cut and adds the job to `_cutPastesRunning`; pasting the same cut again while it runs
+   is refused ("Those items are already being moved"). `ReleaseCutAfterMoveAsync` waits for `job.Finished` and
+   reads `FileOperationJob.SourcesNotDone` (failed or not reached; skipped counts as done). It then checks which
+   of those still exist (off the UI thread). Only if the clipboard still holds this cut does it act: clear it, or
+   put back just the items left. The cut marks follow only if they are still the ones shown at the paste.
+   `PathValidator.SamePathSet` compares path lists in any order.
+4. `NavigateAsync` clears `QuickFilterText` when the folder changes (not on refresh). `_skipQuickFilterPass`
+   stops the clear from filtering the old list once more, and the pending deferred-filter timer is stopped.
+5. New `Utilities/LruCache<TKey,TValue>` (lock, dictionary and linked list). Type, folder and drive icons get
+   their own cache of 4,096; per-file icons get 2,048 (`ShellIntegrationService(fileIconCacheCapacity)`).
+   When full, the entry used least recently goes.
+
+Tests: `HistoryFilterClipboardIconTests` (11):
+- Back or Forward to a deleted folder keeps the history, and works once the folder is back.
+- Two quick Back presses go back two folders.
+- Opening another folder while Back loads keeps the whole history.
+- A session saved during a step holds the on-screen history.
+- The filter clears on a folder change but not on refresh.
+- `SourcesNotDone`, `SamePathSet`, LRU order and concurrency.
+- Ten program icons through a cache of 4 leave the type and folder icons cached.
+
+The six tab tests fail against the 1.3.3 `BrowserTabViewModel`. 246 tests pass. Harness: new mode `smallfixes`
+(17 checks, second in `runall.sh`):
+- F5, Backspace and Enter come back handled from the raise itself.
+- A move held at a name clash keeps the cut on the clipboard, and a second Ctrl+V is refused.
+- After the move, the clipboard is empty and nothing is shown as cut.
+- With one file locked, just that file stays cut, and pasting again moves it and empties the clipboard.
+- Text copied during a move survives it.
+
+On the 1.3.3 code, 7 of these fail (the three keys and four clipboard checks).
+
+Full regression: all 22 modes before `offline` pass. `offline` failed one check in the full run (address bar
+stuck 396 ms; limit 300) and "second click" in back-to-back reruns (the known SMB negative cache). Run alone
+after a 2-minute pause, it passes 6/6 (16 ms).
+
 ## 2026-12-09 (after 1.3.2) — Folder tree: big folders open at once, rows are virtualized, failed folders retry
 
 Item 8 of the improvement plan. 1.3.2 is released; this is not.

@@ -471,6 +471,10 @@ public partial class MainWindow : Window
         }
     }
 
+    /// <remarks>
+    /// Every key this handles is marked handled before its first await: once the handler yields, the key routes on
+    /// at once, and an unhandled key would reach the focused list or tree (and anything bound to it) as well.
+    /// </remarks>
     private async void Window_PreviewKeyDown(object sender, KeyEventArgs e)
     {
         ModifierKeys mods = Keyboard.Modifiers;
@@ -483,15 +487,11 @@ public partial class MainWindow : Window
                                     (key < Key.F1 || key > Key.F24);
         if (!isTypingKeyInTextBox)
         {
-            OrbitShortcutAction? customAction = _shortcutService.MatchShortcut(mods, key);
-            if (customAction.HasValue)
+            if (_shortcutService.MatchShortcut(mods, key) is { } customAction && Enum.IsDefined(customAction))
             {
-                bool handled = await ExecuteShortcutActionAsync(customAction.Value);
-                if (handled)
-                {
-                    e.Handled = true;
-                    return;
-                }
+                e.Handled = true;
+                await ExecuteShortcutActionAsync(customAction);
+                return;
             }
         }
 
@@ -509,8 +509,8 @@ public partial class MainWindow : Window
                     e.Handled = true;
                     return;
                 case Key.N:
-                    await _viewModel.CreateNewFileAsync();
                     e.Handled = true;
+                    await _viewModel.CreateNewFileAsync();
                     return;
             }
         }
@@ -523,11 +523,11 @@ public partial class MainWindow : Window
                     e.Handled = true;
                     return;
                 case Key.N:
-                    await _viewModel.CreateNewFolderAsync();
                     e.Handled = true;
+                    await _viewModel.CreateNewFolderAsync();
                     return;
                 case Key.C:
-                    e.Handled = true; // before the await, or the key keeps routing
+                    e.Handled = true;
                     await _viewModel.CopyFullPathAsync();
                     return;
             }
@@ -537,16 +537,16 @@ public partial class MainWindow : Window
             switch (key)
             {
                 case Key.Left:
-                    await _viewModel.NavigateBackAsync();
                     e.Handled = true;
+                    await _viewModel.NavigateBackAsync();
                     return;
                 case Key.Right:
-                    await _viewModel.NavigateForwardAsync();
                     e.Handled = true;
+                    await _viewModel.NavigateForwardAsync();
                     return;
                 case Key.Up:
-                    await _viewModel.NavigateUpAsync();
                     e.Handled = true;
+                    await _viewModel.NavigateUpAsync();
                     return;
                 case Key.D:
                     _viewModel.BeginAddressEdit();
@@ -561,8 +561,8 @@ public partial class MainWindow : Window
 
         if (mods == ModifierKeys.None && key == Key.F5)
         {
-            await _viewModel.RefreshAsync();
             e.Handled = true;
+            await _viewModel.RefreshAsync();
             return;
         }
 
@@ -573,7 +573,6 @@ public partial class MainWindow : Window
         {
             switch (key)
             {
-                // Handled is set before the await: once the handler yields, the key has already routed on.
                 case Key.C:
                     e.Handled = true;
                     await _viewModel.CopySelectedAsync();
@@ -593,8 +592,8 @@ public partial class MainWindow : Window
                 case Key.Z:
                     if (_viewModel.CanUndoBatchRename)
                     {
-                        await _viewModel.UndoLastBatchRenameAsync();
                         e.Handled = true;
+                        await _viewModel.UndoLastBatchRenameAsync();
                         return;
                     }
                     break;
@@ -602,82 +601,82 @@ public partial class MainWindow : Window
         }
         else if (mods == ModifierKeys.Shift && key == Key.Delete)
         {
-            await _viewModel.DeletePermanentlyAsync();
             e.Handled = true;
+            await _viewModel.DeletePermanentlyAsync();
         }
         else if (mods == ModifierKeys.None)
         {
             switch (key)
             {
                 case Key.F2:
-                    await _viewModel.RenameSelectedAsync();
                     e.Handled = true;
+                    await _viewModel.RenameSelectedAsync();
                     return;
                 case Key.Delete:
-                    await _viewModel.DeleteToRecycleBinAsync();
                     e.Handled = true;
+                    await _viewModel.DeleteToRecycleBinAsync();
                     return;
                 case Key.Enter:
-                    await _viewModel.OpenSelectedAsync();
                     e.Handled = true;
+                    await _viewModel.OpenSelectedAsync();
                     return;
                 case Key.Back:
-                    await _viewModel.NavigateUpAsync();
                     e.Handled = true;
+                    await _viewModel.NavigateUpAsync();
                     return;
             }
         }
     }
 
-    private async Task<bool> ExecuteShortcutActionAsync(OrbitShortcutAction action)
+    private async Task ExecuteShortcutActionAsync(OrbitShortcutAction action)
     {
         switch (action)
         {
             case OrbitShortcutAction.NewTab:
                 await _viewModel.NewTabAsync();
-                return true;
+                return;
             case OrbitShortcutAction.CloseTab:
                 _viewModel.CloseTab();
-                return true;
+                return;
             case OrbitShortcutAction.RestoreClosedTab:
                 await _viewModel.RestoreClosedTabAsync();
-                return true;
+                return;
             case OrbitShortcutAction.ToggleDualPane:
                 await _viewModel.ToggleDualPaneAsync();
-                return true;
+                return;
             case OrbitShortcutAction.SwitchActivePane:
                 _viewModel.SwitchActivePane();
                 GetActivePaneControl().GetActiveListView().Focus();
-                return true;
+                return;
             case OrbitShortcutAction.BatchRename:
                 await _viewModel.OpenBatchRenameAsync();
-                return true;
+                return;
             case OrbitShortcutAction.AdvancedSearch:
                 await _viewModel.OpenAdvancedSearchAsync();
-                return true;
+                return;
             case OrbitShortcutAction.QuickFilter:
                 _viewModel.FocusQuickFilter();
-                return true;
+                return;
             case OrbitShortcutAction.ToggleHiddenFiles:
                 await _viewModel.ToggleHiddenFilesAsync();
-                return true;
+                return;
             case OrbitShortcutAction.TogglePreviewPanel:
                 _viewModel.TogglePreviewPanel();
-                return true;
+                return;
             case OrbitShortcutAction.ToggleSidebar:
                 _viewModel.ToggleSidebar();
-                return true;
+                return;
             case OrbitShortcutAction.DuplicateFinder:
                 await _viewModel.OpenDuplicateFinderAsync();
-                return true;
+                return;
             case OrbitShortcutAction.FolderSizeAnalyzer:
                 await _viewModel.OpenFolderSizeAnalyzerAsync();
-                return true;
+                return;
             case OrbitShortcutAction.CalculateChecksums:
                 _ = _viewModel.OpenChecksumToolAsync();
-                return true;
+                return;
             default:
-                return false;
+                return;
         }
     }
 
