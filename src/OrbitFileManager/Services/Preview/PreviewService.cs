@@ -79,7 +79,7 @@ public sealed class PreviewService
                         CreatedText = FormatDate(dirInfo.CreationTime),
                         ModifiedText = FormatDate(dirInfo.LastWriteTime),
                         AccessedText = FormatDate(dirInfo.LastAccessTime),
-                        AttributesText = DescribeAttributes(dirInfo.Attributes),
+                        AttributesText = DescribeAttributes(dirInfo),
                         LinkTarget = item.LinkTarget,
                         DirectorySummary = summary,
                         Icon = largeIcon ?? item.Icon
@@ -104,7 +104,7 @@ public sealed class PreviewService
                 string created = FormatDate(fileInfo.CreationTime);
                 string modified = FormatDate(fileInfo.LastWriteTime);
                 string accessed = FormatDate(fileInfo.LastAccessTime);
-                string attrs = DescribeAttributes(fileInfo.Attributes);
+                string attrs = DescribeAttributes(fileInfo);
 
                 // 1. Images
                 if (ImageExtensions.Contains(item.Extension) && length > 0 && length <= MaxImageFileBytes)
@@ -494,14 +494,16 @@ public sealed class PreviewService
     private static string FormatDate(DateTime dt) =>
         dt == DateTime.MinValue ? "—" : dt.ToString("yyyy-MM-dd HH:mm:ss");
 
-    private static string DescribeAttributes(FileAttributes attributes)
+    private static string DescribeAttributes(FileSystemInfo item)
     {
+        FileAttributes attributes = item.Attributes;
         var parts = new List<string>();
         if ((attributes & FileAttributes.ReadOnly) != 0) parts.Add("Read-Only");
         if ((attributes & FileAttributes.Hidden) != 0) parts.Add("Hidden");
         if ((attributes & FileAttributes.System) != 0) parts.Add("System");
         if ((attributes & FileAttributes.Archive) != 0) parts.Add("Archive");
-        if ((attributes & FileAttributes.ReparsePoint) != 0) parts.Add("Symbolic Link / Junction");
+        if ((attributes & FileAttributes.ReparsePoint) != 0)
+            parts.Add(FileLinks.IsLink(item.FullName, attributes) ? "Symbolic Link / Junction" : "Reparse Point");
         if ((attributes & FileAttributes.Compressed) != 0) parts.Add("Compressed");
         if ((attributes & FileAttributes.Encrypted) != 0) parts.Add("Encrypted");
         return parts.Count == 0 ? "Normal" : string.Join(", ", parts);

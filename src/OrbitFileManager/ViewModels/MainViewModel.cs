@@ -670,7 +670,11 @@ public partial class MainViewModel : ObservableObject, IDisposable
             return;
 
         _driveWatcher = new DriveWatcher();
-        _driveWatcher.DrivesChanged += () => dispatcher.InvokeAsync(() => _ = RefreshDrivesInPlaceAsync());
+        _driveWatcher.DrivesChanged += () =>
+        {
+            NetworkPaths.Reset(); // a letter can come back mapped to something else
+            dispatcher.InvokeAsync(() => _ = RefreshDrivesInPlaceAsync());
+        };
         _driveWatcher.Start();
     }
 
@@ -1046,6 +1050,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     public async Task RefreshAsync()
     {
         PathProbe.Reset(); // F5 asks offline servers again
+        NetworkPaths.Reset(); // and reads drive types again (a letter may have been remapped)
         Task drives = RefreshDrivesAndTreeAsync(); // an offline mapped drive must not hold up the open folders
         foreach (var tab in GetAllOpenTabs())
             await tab.RefreshAsync(preserveSelection: true);
@@ -1796,15 +1801,37 @@ public partial class MainViewModel : ObservableObject, IDisposable
         if (ActiveTab is null || ActiveTab.SelectedItems.Count == 0)
             return;
 
-        if (IsOperationBusy)
+        if (IsOperationBusy || _deleteStarting)
         {
             StatusMessage = "A delete is still running. Wait for it to finish, or press Cancel.";
             return;
         }
 
+        // Set before the first await: a second Delete pressed while the network check below runs must not start a
+        // second delete (and a second confirmation) for the same items.
+        _deleteStarting = true;
+        try
+        {
+            await ConfirmAndDeleteAsync(permanent);
+        }
+        finally
+        {
+            _deleteStarting = false;
+        }
+    }
+
+    private bool _deleteStarting;
+
+    private async Task ConfirmAndDeleteAsync(bool permanent)
+    {
+        if (ActiveTab is null)
+            return;
+
         var selected = ActiveTab.SelectedItems.ToList();
-        bool isNetworkPath = selected.Any(s => s.FullPath.StartsWith(@"\\", StringComparison.Ordinal));
-        bool effectivePermanent = permanent || isNetworkPath;
+        // Shared folders, mapped drives and removable drives have no Recycle Bin, so a delete there is always permanent
+        // and asks as one (the shell would otherwise destroy the items after its own prompt while Orbit said "recycled").
+        bool noRecycleBin = await NetworkPaths.AnyWithoutRecycleBinAsync(selected.Select(s => s.FullPath));
+        bool effectivePermanent = permanent || noRecycleBin;
         bool containsSystemOrReadOnly = selected.Any(i => i.IsSystem || i.IsReadOnly);
 
         if (effectivePermanent || _settingsService.Current.ConfirmRecycleBinDelete || containsSystemOrReadOnly)
@@ -1814,7 +1841,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 : $"{selected.Count:N0} selected items";
 
             string warning = effectivePermanent
-                ? $"Are you sure you want to PERMANENTLY delete {subject}?{(isNetworkPath && !permanent ? "\n\nNote: Network paths do not use the local Recycle Bin." : "")}\n\nThis action cannot be undone."
+                ? $"Are you sure you want to PERMANENTLY delete {subject}?{(noRecycleBin && !permanent ? "\n\nNote: Network locations (shared folders and mapped drives) and removable drives (USB flash drives, memory cards) have no Recycle Bin." : "")}\n\nThis action cannot be undone."
                 : $"Move {subject} to the Windows Recycle Bin?";
 
             if (containsSystemOrReadOnly)
@@ -1852,16 +1879,23 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 tab.RemoveEntries(removed);
             UpdateDriveSpaceSummary(ActiveTab?.CurrentPath);
 
+            // Every folder left half deleted, by an error or by Stop, is named on the status line: a folder stopped by
+            // Stop has no error of its own, and the error list below is cut at 10.
+            string partly = DeleteSummary.PartlyDeletedNote(result.PartlyDeletedNames);
             if (result.HasErrors)
             {
-                StatusMessage = $"Delete finished with {result.Errors.Count} error(s).";
-                _dialogService.ShowError("Delete Error", string.Join(Environment.NewLine, result.Errors.Take(10)));
+                StatusMessage = $"{(result.IsCancelled ? "Delete stopped" : "Delete finished")} with {result.Errors.Count} error(s). {DeleteSummary.Describe(result, "item")}.{partly}";
+                string more = result.Errors.Count > 10 ? $"{Environment.NewLine}...and {result.Errors.Count - 10:N0} more error(s)." : string.Empty;
+                _dialogService.ShowError("Delete Error", string.Join(Environment.NewLine, result.Errors.Take(10)) + more);
+            }
+            else if (result.IsCancelled)
+            {
+                StatusMessage = $"Delete stopped: {result.SucceededCount:N0} of {paths.Count:N0} item{(paths.Count == 1 ? "" : "s")} removed.{partly}";
             }
             else
             {
-                StatusMessage = effectivePermanent
-                    ? $"Permanently deleted {result.SucceededCount:N0} item{(result.SucceededCount == 1 ? "" : "s")}."
-                    : $"Moved {result.SucceededCount:N0} item{(result.SucceededCount == 1 ? "" : "s")} to Recycle Bin.";
+                // Built from what happened to each item, not from what was asked: a link is removed, not recycled.
+                StatusMessage = DeleteSummary.Describe(result, "item") + ".";
             }
         }
         finally

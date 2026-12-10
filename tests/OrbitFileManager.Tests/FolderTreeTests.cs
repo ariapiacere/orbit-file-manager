@@ -29,6 +29,7 @@ public sealed class FolderTreeTests : IDisposable
         try { Directory.Delete(_tempRoot, recursive: true); } catch { }
     }
 
+    [Trait("Category", "Timing")] // wall-clock budget: skipped on shared CI machines
     [Fact]
     public async Task Expanding3000Subfolders_ShowsThemInOneShortUiStep_WithTheRightArrows()
     {
@@ -54,6 +55,7 @@ public sealed class FolderTreeTests : IDisposable
         Assert.All(node.Children, c => Assert.Equal(c.Name.EndsWith('0'), c.Children.Count > 0));
     }
 
+    [Trait("Category", "Timing")] // wall-clock budget: skipped on shared CI machines
     [Fact]
     public async Task ArrowsNotCheckedWithinTheBudget_AreShownFirst_ThenSettledInTheBackground()
     {

@@ -157,6 +157,126 @@ public sealed class Phase2NavigationAndSessionTests : IDisposable
         Assert.Equal(2, folderNavigatedCount);
     }
 
+    // A copy into the folder being left finished while the next folder was loading: the reload after the copy
+    // cancelled that load and the tab went back. Run like the UI thread (see UiThreadContext), where the reload comes
+    // before the load's continuation.
+    [Fact]
+    public void TabViewModel_RefreshWhileOpeningAnotherFolder_DoesNotPullTheTabBack() => UiThreadContext.Run(async () =>
+    {
+        string left = Path.Combine(_tempRoot, "Leaving");
+        string next = Path.Combine(_tempRoot, "Opening");
+        Directory.CreateDirectory(left);
+        Directory.CreateDirectory(next);
+
+        var paths = new AppPathsService(Path.Combine(_tempRoot, "_navRace"));
+        var logger = new StructuredLogger(paths);
+        var settings = new SettingsService(paths, logger);
+        settings.Load();
+        var browser = new FileBrowserService(new ShellIntegrationService(), logger);
+
+        using var tab = new BrowserTabViewModel(browser, settings, BrowserViewMode.Details);
+        await tab.NavigateAsync(left);
+
+        Task<bool> opening = tab.NavigateAsync(next, recordHistory: true, selectPathsAfterLoad: null);
+        Assert.True(tab.IsLoading);
+        await tab.RefreshAsync(preserveSelection: true);
+
+        Assert.True(await opening);
+        Assert.Equal(next, tab.CurrentPath, ignoreCase: true);
+    });
+
+    // The reload put off while another folder was opening must still come when a newer open replaces that one and
+    // fails: the tab stays on the folder that changed. The reload is scheduled (debounced) when the open ends.
+    [Fact]
+    public void TabViewModel_ReloadPutOffDuringAnOpen_SurvivesANewerOpenThatFails() => UiThreadContext.Run(async () =>
+    {
+        string left = Path.Combine(_tempRoot, "Staying");
+        string next = Path.Combine(_tempRoot, "Opening");
+        Directory.CreateDirectory(left);
+        Directory.CreateDirectory(next);
+        using var tab = NewTab("_navRaceFail");
+        await tab.NavigateAsync(left);
+
+        Task<bool> opening = tab.NavigateAsync(next, recordHistory: true, selectPathsAfterLoad: null);
+        await tab.RefreshAsync(preserveSelection: true); // a copy into "Staying" finished
+        Task<bool> missing = tab.NavigateAsync(Path.Combine(_tempRoot, "Gone"), recordHistory: true, selectPathsAfterLoad: null);
+
+        Assert.False(await opening);
+        Assert.False(await missing);
+        Assert.Equal(left, tab.CurrentPath, ignoreCase: true);
+        Assert.True(ReloadScheduled(tab), "the folder still on screen is reloaded");
+    });
+
+    // The reload a failed open put off must not wipe that open's message (it vanished ~0.35 s after it appeared);
+    // any later reload (a rename, F5, a change seen) clears it, as before.
+    [Fact]
+    public void TabViewModel_ReloadPutOffByAFailedOpen_KeepsItsMessageOnce() => UiThreadContext.Run(async () =>
+    {
+        string left = Path.Combine(_tempRoot, "Here");
+        Directory.CreateDirectory(left);
+        using var tab = NewTab("_navMessage");
+        await tab.NavigateAsync(left);
+
+        Task<bool> missing = tab.NavigateAsync(Path.Combine(_tempRoot, "Gone"), recordHistory: true, selectPathsAfterLoad: null);
+        await tab.RefreshAsync(preserveSelection: true); // a copy into "Here" finished while "Gone" was opening
+        Assert.False(await missing);
+        string? message = tab.ErrorMessage;
+        Assert.NotNull(message);
+        Assert.True(ReloadScheduled(tab));
+
+        // A reload of "Here" started before the scheduled one (a network folder's poll) takes its place: the scheduled
+        // one must not run after it and clear the message.
+        await tab.RefreshAsync(preserveSelection: true);
+        Assert.Equal(message, tab.ErrorMessage);
+        Assert.False(tab.IsUnavailable);
+        Assert.False(ReloadScheduled(tab), "the scheduled reload was replaced");
+
+        await tab.RefreshAsync(preserveSelection: true);
+        Assert.Null(tab.ErrorMessage);
+    });
+
+    // A change the watcher saw in the folder on screen while another folder was opening: when that open fails, the
+    // folder on screen is reloaded.
+    [Fact]
+    public void TabViewModel_WatcherChangeDuringAnOpenThatFails_ReloadsTheFolderOnScreen() => UiThreadContext.Run(async () =>
+    {
+        string left = Path.Combine(_tempRoot, "Watched");
+        Directory.CreateDirectory(left);
+        using var tab = NewTab("_navWatch");
+        await tab.NavigateAsync(left);
+        Assert.Equal(left, WatcherPath(tab), ignoreCase: true);
+
+        Task<bool> missing = tab.NavigateAsync(Path.Combine(_tempRoot, "Gone"), recordHistory: true, selectPathsAfterLoad: null);
+        typeof(BrowserTabViewModel).GetMethod("RequestRefresh", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .Invoke(tab, null); // what the watcher's debounced change calls
+
+        Assert.False(await missing);
+        Assert.True(ReloadScheduled(tab), "the folder still on screen is reloaded");
+    });
+
+    private static string? WatcherPath(BrowserTabViewModel tab) =>
+        (string?)typeof(BrowserTabViewModel).GetField("_watcherPath", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .GetValue(tab);
+
+    private BrowserTabViewModel NewTab(string appFolder)
+    {
+        var paths = new AppPathsService(Path.Combine(_tempRoot, appFolder));
+        var logger = new StructuredLogger(paths);
+        var settings = new SettingsService(paths, logger);
+        settings.Load();
+        var tab = new BrowserTabViewModel(new FileBrowserService(new ShellIntegrationService(), logger), settings, BrowserViewMode.Details);
+        // A long debounce keeps a scheduled reload visible to ReloadScheduled however slow the machine is.
+        typeof(BrowserTabViewModel).GetField("_refreshDebounce", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .SetValue(tab, TimeSpan.FromMinutes(1));
+        return tab;
+    }
+
+    // The debounced reload runs through the app's dispatcher, which tests do not have; whether it was scheduled is
+    // read from the tab (NewTab makes its debounce a minute long, so the check does not race it).
+    private static bool ReloadScheduled(BrowserTabViewModel tab) =>
+        typeof(BrowserTabViewModel).GetField("_refreshDebounceCts", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .GetValue(tab) is not null;
+
     public void Dispose()
     {
         try

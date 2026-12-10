@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.IO;
 using System.Text.Json;
 
@@ -39,7 +40,8 @@ public sealed class StructuredLogger
             };
 
             string line = JsonSerializer.Serialize(payload) + Environment.NewLine;
-            string logFile = Path.Combine(_paths.LogsDirectory, $"orbit-{DateTime.Now:yyyyMMdd}.jsonl");
+            // Gregorian whatever the user's calendar (Thai settings would give year 2569): Clear Temp Files reads the date.
+            string logFile = Path.Combine(_paths.LogsDirectory, string.Create(CultureInfo.InvariantCulture, $"orbit-{DateTime.Now:yyyyMMdd}.jsonl"));
 
             lock (_sync)
             {

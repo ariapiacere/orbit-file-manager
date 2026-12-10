@@ -18,6 +18,7 @@ public partial class DuplicateFinderDialog : Window
     private readonly ObservableCollection<DuplicateFileEntry> _flatEntries = [];
     private IReadOnlyList<DuplicateFileGroup> _groups = [];
     private CancellationTokenSource? _cts;
+    private string _lastScannedFolder;
 
     public bool FilesModified { get; private set; }
 
@@ -34,6 +35,7 @@ public partial class DuplicateFinderDialog : Window
         _useDarkTitleBar = useDarkTitleBar;
 
         TargetFolderBox.Text = initialFolder;
+        _lastScannedFolder = initialFolder;
         IncludeHiddenCheck.IsChecked = defaultHidden;
 
         ICollectionView view = CollectionViewSource.GetDefaultView(_flatEntries);
@@ -51,13 +53,25 @@ public partial class DuplicateFinderDialog : Window
 
     private async Task RunScanAsync()
     {
-        string folder = PathValidator.NormalizePath(TargetFolderBox.Text);
-        if (string.IsNullOrWhiteSpace(folder) || !Directory.Exists(folder))
+        // Typed text gets %VARIABLES% expanded; the folder the box was filled with (or last scanned) is taken literally.
+        string folder = PathValidator.ResolveTypedPath(TargetFolderBox.Text, _lastScannedFolder);
+        // ForFileSystem: "Foo." must not pass as its neighbour "Foo".
+        if (string.IsNullOrWhiteSpace(folder) || !Directory.Exists(PathValidator.ForFileSystem(folder)))
         {
             StatusFooterText.Text = "Please enter an existing directory path to scan.";
             return;
         }
 
+        // Windows would scan the neighbour ("rep." as "rep"), and the results would be another folder's files.
+        if (PathValidator.NeedsExtendedPath(folder))
+        {
+            StatusFooterText.Text = $"{PathValidator.CannotOpenReason(folder)}. Rename it first.";
+            return;
+        }
+
+        // Show the folder actually scanned (a typed %VARIABLE% expanded), and take it literally next time.
+        _lastScannedFolder = folder;
+        TargetFolderBox.Text = folder;
         var cts = CancellationHelper.Replace(ref _cts);
 
         StartScanButton.IsEnabled = false;
@@ -170,32 +184,46 @@ public partial class DuplicateFinderDialog : Window
         if (marked.Count == 0)
             return;
 
+        // Off until this delete is done or not confirmed: a second click during the network check below would ask
+        // (and delete) twice.
+        RecycleSelectedButton.IsEnabled = false;
+
+        // Network locations and removable drives have no Recycle Bin: say so and delete permanently, as the main
+        // window does, instead of letting the shell destroy the files while this says "recycled".
+        var paths = marked.Select(m => m.FullPath).ToList();
+        bool onNetwork = await NetworkPaths.AnyWithoutRecycleBinAsync(paths);
+        string size = FileSizeFormatter.FormatBytes(marked.Sum(m => m.SizeBytes));
+
         // Safety check: warn if an entire group has ALL copies checked!
         bool anyGroupWipedOut = _groups.Any(g => g.Files.All(f => f.IsMarkedForRemoval));
+        string question = onNetwork
+            ? $"PERMANENTLY delete {marked.Count:N0} checked duplicate file(s) ({size})?\n\nNote: Network locations (shared folders and mapped drives) and removable drives (USB flash drives, memory cards) have no Recycle Bin. This cannot be undone."
+            : $"Move {marked.Count:N0} checked duplicate file(s) ({size}) to the Windows Recycle Bin?";
         string warning = anyGroupWipedOut
-            ? $"WARNING: At least one duplicate group has EVERY copy checked (zero copies kept)!\n\nMove {marked.Count:N0} checked file(s) to the Windows Recycle Bin?"
-            : $"Move {marked.Count:N0} checked duplicate file(s) ({FileSizeFormatter.FormatBytes(marked.Sum(m => m.SizeBytes))}) to the Windows Recycle Bin?";
+            ? $"WARNING: At least one duplicate group has EVERY copy checked (zero copies kept)!\n\n{question}"
+            : question;
 
         var confirm = new ConfirmActionDialog(
-            "Recycle Checked Duplicates",
+            onNetwork ? "Delete Checked Duplicates" : "Recycle Checked Duplicates",
             warning,
-            "Move to Recycle Bin",
-            isDanger: anyGroupWipedOut,
+            onNetwork ? "Delete Permanently" : "Move to Recycle Bin",
+            isDanger: anyGroupWipedOut || onNetwork,
             useDarkTitleBar: _useDarkTitleBar)
         {
             Owner = this
         };
 
         if (confirm.ShowDialog() != true)
+        {
+            RecycleSelectedButton.IsEnabled = true;
             return;
+        }
 
-        RecycleSelectedButton.IsEnabled = false;
-        var paths = marked.Select(m => m.FullPath).ToList();
         var progress = new Progress<string>(msg => StatusFooterText.Text = msg);
 
         var result = await _fileOperationService.DeleteItemsAsync(
             paths,
-            permanent: false,
+            permanent: onNetwork,
             statusProgress: progress,
             cancellationToken: CancellationToken.None);
 
@@ -203,9 +231,8 @@ public partial class DuplicateFinderDialog : Window
             FilesModified = true;
 
         await RunScanAsync();
-        StatusFooterText.Text = result.HasErrors
-            ? $"Moved {result.SucceededCount:N0} file(s) to Recycle Bin ({result.Errors.Count} error(s))."
-            : $"Moved {result.SucceededCount:N0} duplicate file(s) to the Recycle Bin.";
+        string done = DeleteSummary.Describe(result, "duplicate file");
+        StatusFooterText.Text = result.HasErrors ? $"{done} ({result.Errors.Count} error(s))." : done + ".";
     }
 
     private void StopScan_Click(object sender, RoutedEventArgs e)

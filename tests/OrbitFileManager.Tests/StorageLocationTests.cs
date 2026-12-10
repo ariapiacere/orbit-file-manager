@@ -129,7 +129,7 @@ public sealed class StorageLocationTests : IDisposable
     }
 
     [Fact]
-    public void ClearTempFilesKeepsDataTodaysLogAndTheRunningBuild()
+    public void ClearTempFilesKeepsDataTodaysLogTheRunningBuildAndFilesOrbitDidNotWrite()
     {
         var now = new DateTime(2026, 11, 25, 14, 0, 0);
         var paths = new AppPathsService(_install, _appData);
@@ -139,11 +139,11 @@ public sealed class StorageLocationTests : IDisposable
 
         string[] removed =
         [
-            Write(Path.Combine(paths.CacheDirectory, "thumbs", "a.bin"), 1000),
             Write(Path.Combine(updateRoot, "1.2.7", "OrbitFileManager.exe"), 5000),
             Write(Path.Combine(updateRoot, "apply-update.log"), 10),
             Write(Path.Combine(paths.LogsDirectory, "orbit-20261101.jsonl"), 300),
             Write(Path.Combine(paths.DataDirectory, "favorites.json.tmp"), 20, now.AddHours(-1)),
+            Write(Path.Combine(paths.DataDirectory, ".write_probe_0123.tmp"), 5, now.AddHours(-1)),
             Write(Path.Combine(extraction, "older", "wpfgfx_cor3.dll"), 4000),
         ];
         string[] kept =
@@ -153,30 +153,62 @@ public sealed class StorageLocationTests : IDisposable
             Write(Path.Combine(paths.DataDirectory, "sessions.json.bak"), 70),
             Write(Path.Combine(paths.DataDirectory, "sessions.json.tmp"), 80, now), // a save in progress
             Write(Path.Combine(paths.LogsDirectory, "orbit-20261125.jsonl"), 90),
+            Write(Path.Combine(paths.LogsDirectory, "orbit-20261126.jsonl"), 15), // dated tomorrow: not "earlier"
             Write(Path.Combine(running, "wpfgfx_cor3.dll"), 4000),
+            // Not Orbit's: Orbit never writes to Cache, and only its own names count in Data and Logs.
+            Write(Path.Combine(paths.CacheDirectory, "thumbs", "a.bin"), 1000),
+            Write(Path.Combine(paths.CacheDirectory, "other-app", "x.bin"), 2000),
+            Write(Path.Combine(paths.DataDirectory, "notes.tmp"), 30, now.AddHours(-1)),
+            Write(Path.Combine(paths.LogsDirectory, "orbit-notes.jsonl"), 40),
+            Write(Path.Combine(paths.LogsDirectory, "other.log"), 45),
         ];
 
-        var temp = new TempFilesService(paths.CacheDirectory, paths.LogsDirectory, paths.DataDirectory, updateRoot, () => running, () => now);
+        var temp = new TempFilesService(paths.LogsDirectory, paths.DataDirectory, updateRoot, () => running, () => now);
 
-        Assert.Equal(new TempUsage(10330, 6), temp.Measure());
-        Assert.Equal(new TempUsage(10330, 6), temp.Clear());
+        Assert.Equal(new TempUsage(9335, 6), temp.Measure());
+        Assert.Equal(new TempUsage(9335, 6), temp.Clear());
 
         Assert.All(removed, file => Assert.False(File.Exists(file), file));
         Assert.All(kept, file => Assert.True(File.Exists(file), file));
-        Assert.True(Directory.Exists(paths.CacheDirectory));
-        Assert.Empty(Directory.EnumerateFileSystemEntries(paths.CacheDirectory));
         Assert.False(Directory.Exists(updateRoot));
         Assert.False(Directory.Exists(Path.Combine(extraction, "older")));
         Assert.Equal(new TempUsage(0, 0), temp.Measure());
+    }
+
+    // Up to 1.3.4 the logger used the current culture's calendar: with Thai settings 2026-11-24 was "orbit-25691124".
+    [Fact]
+    public void ClearTempFilesReadsOldLogNamesInTheBuddhistCalendar()
+    {
+        var now = new DateTime(2026, 11, 25, 14, 0, 0);
+        var paths = new AppPathsService(_install, _appData);
+        string yesterdayThai = Write(Path.Combine(paths.LogsDirectory, "orbit-25691124.jsonl"), 100);
+        string todayThai = Write(Path.Combine(paths.LogsDirectory, "orbit-25691125.jsonl"), 30);
+        string today = Write(Path.Combine(paths.LogsDirectory, "orbit-20261125.jsonl"), 20);
+        var temp = new TempFilesService(paths.LogsDirectory, paths.DataDirectory, Path.Combine(_root, "none"), () => null, () => now);
+
+        var culture = System.Globalization.CultureInfo.CurrentCulture;
+        System.Globalization.CultureInfo.CurrentCulture = new System.Globalization.CultureInfo("th-TH");
+        try
+        {
+            Assert.Equal(new TempUsage(100, 1), temp.Clear());
+        }
+        finally
+        {
+            System.Globalization.CultureInfo.CurrentCulture = culture;
+        }
+
+        Assert.False(File.Exists(yesterdayThai));
+        Assert.True(File.Exists(todayThai));
+        Assert.True(File.Exists(today));
     }
 
     [Fact]
     public void ClearTempFilesSkipsFilesInUse()
     {
         var paths = new AppPathsService(_install, _appData);
-        string busy = Write(Path.Combine(paths.CacheDirectory, "busy.bin"), 100);
-        string free = Write(Path.Combine(paths.CacheDirectory, "free.bin"), 200);
-        var temp = new TempFilesService(paths.CacheDirectory, paths.LogsDirectory, paths.DataDirectory, Path.Combine(_root, "none"), () => null, () => DateTime.Now);
+        string busy = Write(Path.Combine(paths.LogsDirectory, "orbit-20200101.jsonl"), 100);
+        string free = Write(Path.Combine(paths.LogsDirectory, "orbit-20200102.jsonl"), 200);
+        var temp = new TempFilesService(paths.LogsDirectory, paths.DataDirectory, Path.Combine(_root, "none"), () => null, () => DateTime.Now);
 
         using (new FileStream(busy, FileMode.Open, FileAccess.Read, FileShare.None))
         {

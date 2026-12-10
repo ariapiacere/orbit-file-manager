@@ -160,6 +160,7 @@
                                                         AllowDrop="True"
                                                         MouseDown="TabPill_MouseDown"
                                                         MouseMove="TabPill_MouseMove"
+                                                        DragOver="TabPill_DragOver"
                                                         Drop="TabPill_Drop">
                                                     <Border.ContextMenu>
                                                         <ContextMenu Loaded="TabContextMenu_Loaded">

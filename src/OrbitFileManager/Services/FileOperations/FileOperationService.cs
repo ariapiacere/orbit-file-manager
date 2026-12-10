@@ -11,10 +11,17 @@ namespace OrbitFileManager.Services.FileOperations;
 public sealed class FileOperationService
 {
     private readonly StructuredLogger _logger;
+    private readonly Func<string, bool> _hasNoRecycleBin;
+    private readonly Func<IReadOnlyList<string>, (int ErrorCode, bool Aborted)> _shellRecycle;
 
-    public FileOperationService(StructuredLogger logger)
+    /// <param name="hasNoRecycleBin">Which paths have no Recycle Bin (network locations, removable drives). Defaults to <see cref="NetworkPaths.HasNoRecycleBin(string?)"/>; tests pass their own.</param>
+    /// <param name="shellRecycle">Moves a batch of paths to the Recycle Bin (the shell's delete with undo) and returns its result. Tests pass their own, so that no test run fills the user's Recycle Bin.</param>
+    public FileOperationService(StructuredLogger logger, Func<string, bool>? hasNoRecycleBin = null,
+        Func<IReadOnlyList<string>, (int ErrorCode, bool Aborted)>? shellRecycle = null)
     {
         _logger = logger;
+        _hasNoRecycleBin = hasNoRecycleBin ?? (path => NetworkPaths.HasNoRecycleBin(path));
+        _shellRecycle = shellRecycle ?? ShellRecycle;
     }
 
     public Task<(bool Success, string? CreatedPath, string? ErrorMessage)> CreateFolderAsync(
@@ -28,6 +35,8 @@ public sealed class FileOperationService
                 return (false, null, validationError);
 
             string normalizedParent = PathValidator.NormalizePath(parentDirectory);
+            if (UnopenableParentError(normalizedParent) is { } unopenable)
+                return (false, null, unopenable);
             if (!Directory.Exists(normalizedParent))
                 return (false, null, $"Parent folder '{normalizedParent}' does not exist.");
 
@@ -60,6 +69,8 @@ public sealed class FileOperationService
                 return (false, null, validationError);
 
             string normalizedParent = PathValidator.NormalizePath(parentDirectory);
+            if (UnopenableParentError(normalizedParent) is { } unopenable)
+                return (false, null, unopenable);
             if (!Directory.Exists(normalizedParent))
                 return (false, null, $"Parent folder '{normalizedParent}' does not exist.");
 
@@ -81,6 +92,16 @@ public sealed class FileOperationService
         });
     }
 
+    // A folder such as 'rep.' is shown as unavailable, but Windows would create the new item in its neighbour 'rep'.
+    private static string? UnopenableParentError(string parent)
+    {
+        if (!PathValidator.NeedsExtendedPath(parent))
+            return null;
+        if (!Directory.Exists(PathValidator.ToExtendedPath(parent)))
+            return $"Parent folder '{parent}' does not exist.";
+        return $"Nothing was created: {PathValidator.CannotOpenReason(parent)}, and Windows would put the new item in another folder. Rename it first.";
+    }
+
     public Task<(bool Success, string? NewPath, string? ErrorMessage)> RenameAsync(
         string sourcePath,
         string newName)
@@ -92,8 +113,10 @@ public sealed class FileOperationService
                 return (false, null, validationError);
 
             string normalizedSource = PathValidator.NormalizePath(sourcePath);
-            bool isDir = Directory.Exists(normalizedSource);
-            bool isFile = !isDir && File.Exists(normalizedSource);
+            // A name Windows would rewrite ("nul", "rep.") is renamed as it is on disk, not its neighbour "rep".
+            string diskSource = PathValidator.ForFileSystem(normalizedSource);
+            bool isDir = Directory.Exists(diskSource);
+            bool isFile = !isDir && File.Exists(diskSource);
 
             if (!isDir && !isFile)
                 return (false, null, "The selected item no longer exists.");
@@ -107,6 +130,10 @@ public sealed class FileOperationService
                 return (true, normalizedSource, null);
 
             string targetPath = Path.Combine(parentDir, newName);
+            // Both sides in one form: Directory.Move refuses "\\?\C:\" to "C:\" as two volumes.
+            string diskTarget = string.Equals(diskSource, normalizedSource, StringComparison.Ordinal)
+                ? targetPath
+                : PathValidator.ToExtendedPath(targetPath);
             bool isCaseOnlyRename = string.Equals(currentName, newName, StringComparison.OrdinalIgnoreCase);
 
             if (!isCaseOnlyRename && PathValidator.EntryExists(targetPath))
@@ -118,18 +145,18 @@ public sealed class FileOperationService
                 {
                     if (isCaseOnlyRename)
                     {
-                        string tempPath = Path.Combine(parentDir, $".orbit_case_{Guid.NewGuid():N}");
-                        Directory.Move(normalizedSource, tempPath);
-                        Directory.Move(tempPath, targetPath);
+                        string tempPath = Path.Combine(Path.GetDirectoryName(diskTarget)!, $".orbit_case_{Guid.NewGuid():N}");
+                        Directory.Move(diskSource, tempPath);
+                        Directory.Move(tempPath, diskTarget);
                     }
                     else
                     {
-                        Directory.Move(normalizedSource, targetPath);
+                        Directory.Move(diskSource, diskTarget);
                     }
                 }
                 else
                 {
-                    File.Move(normalizedSource, targetPath);
+                    File.Move(diskSource, diskTarget);
                 }
 
                 _logger.Info("FileOps", "Renamed item.", new { from = normalizedSource, to = targetPath });
@@ -155,13 +182,18 @@ public sealed class FileOperationService
             var errors = new List<string>();
             // Recycle Bin moves are collected and sent to the shell in batches after this loop.
             var toRecycle = new List<(string RawPath, string FullPath)>();
+            int permanentlyDeleted = 0;
+            var partlyDeleted = new List<string>();
 
             FileOperationResult Result(bool cancelled = false) => new()
             {
                 SucceededCount = removed.Count,
+                RecycledCount = removed.Count - permanentlyDeleted,
+                PermanentlyDeletedCount = permanentlyDeleted,
                 IsCancelled = cancelled,
                 RemovedPaths = removed,
-                Errors = errors
+                Errors = errors,
+                PartlyDeletedNames = partlyDeleted
             };
 
             foreach (string rawPath in paths)
@@ -177,56 +209,94 @@ public sealed class FileOperationService
                     continue;
                 }
 
+                int removedInside = 0; // items inside a folder already gone for good, if its delete stops halfway
                 try
                 {
-                    bool isDir = Directory.Exists(fullPath);
-                    bool isFile = !isDir && File.Exists(fullPath);
+                    // A name Windows would rewrite ("nul", "name.") is used as it is on disk.
+                    string diskPath = PathValidator.ForFileSystem(fullPath);
+                    bool isDir = Directory.Exists(diskPath);
+                    bool isFile = !isDir && File.Exists(diskPath);
 
                     if (!isDir && !isFile)
                         continue;
 
-                    FileAttributes attrs = File.GetAttributes(fullPath);
-                    bool isReparsePoint = (attrs & FileAttributes.ReparsePoint) != 0;
+                    FileAttributes attrs = File.GetAttributes(diskPath);
 
-                    if (isDir && isReparsePoint)
+                    if (isDir && FileLinks.IsLink(diskPath, attrs))
                     {
                         // Critical safety rule: deleting a junction or directory symlink must ONLY remove
                         // the link itself and never recursively delete the target folder's contents.
+                        // Other reparse points (cloud placeholders) are ordinary folders and take the paths below.
                         statusProgress?.Report($"Deleting {itemName}...");
-                        Directory.Delete(fullPath, recursive: false);
+                        if ((attrs & FileAttributes.ReadOnly) != 0)
+                            File.SetAttributes(diskPath, attrs & ~FileAttributes.ReadOnly);
+                        Directory.Delete(diskPath, recursive: false);
                     }
                     else if (!permanent)
                     {
-                        toRecycle.Add((rawPath, fullPath));
+                        // Network locations and removable drives have no Recycle Bin: the shell would delete for good
+                        // (after its own prompt) and Orbit would call it recycled. Callers ask for a permanent delete
+                        // there; this makes sure no caller is misled.
+                        if (_hasNoRecycleBin(fullPath))
+                        {
+                            errors.Add($"'{itemName}' is on a network location or a removable drive, which has no Recycle Bin. It was not deleted; use Delete Permanently (Shift+Del).");
+                            continue;
+                        }
+
+                        // The shell cannot recycle a name like "nul", and for "rep." it would delete its neighbour "rep".
+                        // It does not take a \\?\ path either (a tab opened by typing one): it gets the plain path when
+                        // that names the same item, short enough for the shell and not rewritten.
+                        string shellPath = NativeFile.FromExtendedPath(fullPath);
+                        if (shellPath.StartsWith(@"\\?\", StringComparison.Ordinal) || shellPath.StartsWith(@"\\.\", StringComparison.Ordinal))
+                        {
+                            // \\?\Volume{…}\x, \\.\GLOBALROOT\…: the shell takes only drive and share paths (error 0x7C).
+                            errors.Add($"'{itemName}' is open through a device path, which the Recycle Bin cannot take. It was not deleted; use Delete Permanently (Shift+Del).");
+                            continue;
+                        }
+
+                        if (!string.Equals(diskPath, fullPath, StringComparison.Ordinal)
+                            || (!string.Equals(shellPath, fullPath, StringComparison.Ordinal)
+                                && (shellPath.Length >= 260 || PathValidator.NeedsExtendedPath(shellPath))))
+                        {
+                            errors.Add($"'{itemName}' has a name the Recycle Bin cannot take. It was not deleted; use Delete Permanently (Shift+Del).");
+                            continue;
+                        }
+
+                        toRecycle.Add((rawPath, shellPath));
                         continue;
                     }
                     else
                     {
                         statusProgress?.Report($"Deleting {itemName}...");
                         if (isDir)
-                        {
-                            ClearReadOnlyAttributesRecursively(new DirectoryInfo(fullPath));
-                            Directory.Delete(fullPath, recursive: true);
-                        }
+                            FileDeleter.DeleteTree(fullPath, cancellationToken, () => removedInside++); // hidden, system and read-only items too
                         else
-                        {
-                            if ((attrs & FileAttributes.ReadOnly) != 0)
-                                File.SetAttributes(fullPath, attrs & ~FileAttributes.ReadOnly);
-                            File.Delete(fullPath);
-                        }
+                            FileDeleter.DeleteFile(fullPath);
                     }
 
                     removed.Add(rawPath);
+                    permanentlyDeleted++;
                     _logger.Info("FileOps", "Permanently deleted item.", new { fullPath });
                 }
                 catch (OperationCanceledException)
                 {
+                    if (removedInside > 0)
+                        partlyDeleted.Add(itemName); // no error names it, so the caller must
                     return Result(cancelled: true);
                 }
                 catch (Exception ex)
                 {
                     _logger.Error("FileOps", $"Failed to delete '{fullPath}'.", ex);
-                    errors.Add($"'{itemName}': {ex.Message}");
+                    string reason = WithoutExtendedPrefix(ex.Message);
+                    if (removedInside > 0)
+                    {
+                        partlyDeleted.Add(itemName);
+                        errors.Add($"'{itemName}' was only partly deleted ({removedInside:N0} item{(removedInside == 1 ? " inside is" : "s inside are")} gone for good): {reason}");
+                    }
+                    else
+                    {
+                        errors.Add($"'{itemName}': {reason}");
+                    }
                 }
             }
 
@@ -239,6 +309,10 @@ public sealed class FileOperationService
     // large selections take seconds to minutes. Batches keep that to one call per chunk while still letting
     // the user cancel between chunks and see progress.
     private const int RecycleBatchSize = 250;
+
+    // Deletes use \\?\ paths, and .NET puts the path it was given into its messages: show the usual form.
+    private static string WithoutExtendedPrefix(string message) =>
+        message.Replace(@"\\?\UNC\", @"\\", StringComparison.Ordinal).Replace(@"\\?\", string.Empty, StringComparison.Ordinal);
 
     /// <summary>Moves items to the Recycle Bin in shell batches. Returns true when the operation was cancelled.</summary>
     private bool RecycleInBatches(
@@ -258,13 +332,13 @@ public sealed class FileOperationService
                 ? $"Moving {Path.GetFileName(batch[0].FullPath)} to Recycle Bin..."
                 : $"Moving {start + batch.Count:N0} of {items.Count:N0} items to Recycle Bin...");
 
-            var (errorCode, aborted) = ShellRecycle(batch.Select(i => i.FullPath));
+            var (errorCode, aborted) = _shellRecycle(batch.Select(i => i.FullPath).ToList());
 
             // The shell reports one result for the whole batch, so check what is actually gone.
             var recycledNow = new List<string>(batch.Count);
             foreach (var (rawPath, fullPath) in batch)
             {
-                if (!PathValidator.EntryExists(fullPath))
+                if (!PathValidator.EntryExists(PathValidator.ForFileSystem(fullPath)))
                 {
                     removed.Add(rawPath);
                     recycledNow.Add(fullPath);
@@ -286,7 +360,7 @@ public sealed class FileOperationService
         return false;
     }
 
-    private static (int ErrorCode, bool Aborted) ShellRecycle(IEnumerable<string> fullPaths)
+    private static (int ErrorCode, bool Aborted) ShellRecycle(IReadOnlyList<string> fullPaths)
     {
         var op = new SHFILEOPSTRUCT
         {
@@ -396,24 +470,4 @@ public sealed class FileOperationService
         }
     }
 
-    private static void ClearReadOnlyAttributesRecursively(DirectoryInfo directory)
-    {
-        if ((directory.Attributes & FileAttributes.ReparsePoint) != 0)
-            return;
-
-        foreach (FileInfo file in directory.EnumerateFiles("*", new EnumerationOptions { IgnoreInaccessible = true }))
-        {
-            try
-            {
-                if ((file.Attributes & FileAttributes.ReadOnly) != 0)
-                    file.Attributes &= ~FileAttributes.ReadOnly;
-            }
-            catch { }
-        }
-
-        foreach (DirectoryInfo sub in directory.EnumerateDirectories("*", new EnumerationOptions { IgnoreInaccessible = true }))
-        {
-            ClearReadOnlyAttributesRecursively(sub);
-        }
-    }
 }

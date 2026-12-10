@@ -69,7 +69,7 @@ public sealed class SettingsAndNavigationTests : IDisposable
 
         string[] expected = ["__first", "_2", "_10", "_xxxx", "0X", "sc_2", "sc_10"];
         Assert.Equal(expected, BrowserTabViewModel.SortEntries(items, SortColumn.Name, false).Select(i => i.Name));
-        Assert.Equal(expected.Reverse(), BrowserTabViewModel.SortEntries(items, SortColumn.Name, true).Select(i => i.Name));
+        Assert.Equal(Enumerable.Reverse(expected), BrowserTabViewModel.SortEntries(items, SortColumn.Name, true).Select(i => i.Name));
     }
 
     [Fact]

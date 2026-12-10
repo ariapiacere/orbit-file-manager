@@ -11,8 +11,9 @@
 - **Folder tree**: its own resizable area at the bottom of the sidebar (drag the bar above it; double-click resets; Mini mode hides it). Rows are virtualized, and folders are read off the UI thread, so expanding a folder with 25,000 subfolders shows them in a fraction of a second without freezing the window. Expand arrows are settled in the background (network folders all show one until expanded), and a folder that could not be read (offline share, drive not ready) keeps its arrow and is read again on the next expand. A folder opens when you click it or move to it with the arrow keys, including a second click on the folder already selected.
 - **Services Layer**:
   - `FileBrowserService` & `ShellIntegrationService`: Low-allocation `FileSystemEnumerable`, `FileSystemWatcher` external change tracking, `SHGetFileInfo` icons/types, `ShellExecuteEx` native Properties dialog, and Explorer `CF_HDROP` + `Preferred DropEffect` clipboard interop.
-  - `FileOperationQueue` & `FileCopier`: every copy and move goes through one background channel worker queue with byte-level progress, transfer speed, ETA, Pause/Resume (`ManualResetEventSlim`), Cancel, conflict resolution (`Skip`, `Overwrite`, `Keep Both` + *Apply to All*), same-drive moves by rename, and staged copies: `CopyFileEx` into a `.{guid}.orbit_part` file (all data streams, so the downloaded-from-the-internet mark stays; attributes, created and modified dates; names up to the 255-character limit), flushed to disk, then renamed into place. Copied folders keep their attributes and dates.
-  - `FileOperationService`: create, rename, delete (symlink/junction non-recursive deletion safeguards, Windows Recycle Bin support) and the Explorer clipboard.
+  - `FileOperationQueue` & `FileCopier`: every copy and move goes through one background channel worker queue with byte-level progress, transfer speed, ETA, Pause/Resume (`ManualResetEventSlim`), Cancel, conflict resolution (`Skip`, `Overwrite`, `Keep Both` + *Apply to All*), same-drive moves by rename, and staged copies: `CopyFileEx` into a `.{guid}.orbit_part` file (all data streams, so the downloaded-from-the-internet mark stays; attributes, created and modified dates; names up to the 255-character limit), flushed to disk, then renamed into place. Copied folders keep their attributes and dates. Before anything is replaced or deleted, the queue checks file identity (volume serial + file id), so the same folder reached under another spelling (a mapped drive and its `\\server\share` path, a `subst` drive, a junction) or a file in the destination that is the same file (a hard link) is never copied onto itself and then deleted: a move there is skipped, and a copy gets a " - Copy" name.
+  - `FileOperationService`: create, rename, delete and the Explorer clipboard. A junction or symbolic link is removed as the link only, never what it points to; other reparse points (cloud-sync placeholders, deduplicated files) are ordinary items (`FileLinks`: the reparse tag's name-surrogate bit). Permanent delete clears read-only on every file and folder inside, hidden and system ones included, so a git repository goes in one go (`FileDeleter`). Shared folders, mapped network drives and removable drives (USB flash drives, memory cards) have no Recycle Bin, so a delete there always asks as a permanent delete (`NetworkPaths.HasNoRecycleBin`), except inside a user's known folder (Documents, Desktop, Pictures…) moved there, which keeps its Recycle Bin as in Explorer; and the status line says what was recycled and what was deleted for good (except an item Windows itself offers to delete for good because it is too large for the Recycle Bin).
+  - Paths are taken literally: a name that looks like `%USERNAME%` is that name (only text typed into the address bar or a folder box has `%VARIABLES%` expanded), and names Windows would rewrite, such as `nul` (left behind by some scripts) or a name ending with a dot, are deleted and renamed as they are on disk instead of being mistaken for a device or a neighbouring file. Which names count is asked of Windows itself (Windows 10 also treats names such as `con.h` as devices; Windows 11 does not). Copying or moving such a name, or opening a folder with such a name (Windows would show its neighbour's files), is refused with a message, and nothing is deleted.
   - `BatchRenameService`: Two-column live preview, prefix/suffix/base override, text/Regex replace (with regex timeout protection), capitalization, sequential numbering, character removal, collision & reserved Windows device name validation (each folder read once, so the preview keeps up with typing on thousands of items), two-step execution that gives every item its original name back if any step fails, and verified Undo (`Ctrl+Z`).
   - `SearchQueryParser` & `FileSearchService`: Boolean AST parser (`AND`, `OR`, `NOT`, parentheses) with streaming incremental results into dedicated search tabs, regex backtracking timeouts, and saved JSON presets. Each search tab runs its own `SearchSession` (spinner on the tab; **Stop search** keeps what was found; closing the tab or opening a folder in it stops the search). Matches reach the window in batches at most every 150 ms, without blocking it, and Delete and other searches keep working meanwhile.
   - `PreviewService` & `ThumbnailService`: `IShellItemImageFactory` shell thumbnails with bounded LRU caching, zoomable/checkerboard image preview (large photos decoded once at preview size; previews wait for a moving selection to settle), non-locking 64 KB text/code preview, PDF header/page visual preview, Windows Property System (`IPropertyStore`) audio/video metadata, and binary PE/hex signature inspection.
@@ -29,7 +30,7 @@ Since 1.2.8 favorites, settings, tabs and logs live in `%LOCALAPPDATA%\OrbitFile
   - favorites missing from AppData are added;
   - the old folder is left as it was.
 - **Portable mode:** put an empty file named `portable.txt` next to the exe to keep everything beside it (for example on a USB stick). Orbit also falls back to the exe folder if it cannot create the AppData folder.
-- **Settings → Data & Temp Files** opens the data folder and shows how much temporary space Orbit uses: downloaded updates, cache, logs from earlier days and native libraries of older builds. **Clear Temp Files** deletes them after asking. Favorites, settings and tabs are never touched.
+- **Settings → Data & Temp Files** opens the data folder and shows how much temporary space Orbit uses: downloaded updates, logs from earlier days, unfinished saves and native libraries of older builds. **Clear Temp Files** deletes them after asking. Only files Orbit itself writes are counted: favorites, settings, tabs and anything else in the data folder (including `Cache`) are never touched.
 
 ```text
 %LOCALAPPDATA%\OrbitFileManager\     (or the exe folder in portable mode)
@@ -58,7 +59,7 @@ On start every saved tab comes back, including tabs whose folder is gone or offl
 
 ## 2. Build, Test & Portable Publish Commands
 
-> **SDK Note**: `<OrbitTargetFramework>` is centralized in `Directory.Build.props` (currently targeting `net8.0-windows` to match the installed .NET 8.0.425 SDK; change `<OrbitTargetFramework>` to `net10.0-windows` when building with the .NET 10 SDK).
+> **SDK Note**: `<OrbitTargetFramework>` is centralized in `Directory.Build.props` (currently targeting `net8.0-windows` to match the installed .NET 8.0.425 SDK; change `<OrbitTargetFramework>` to `net10.0-windows` when building with the .NET 10 SDK, and the SDK version in `global.json` with it). `global.json` keeps every build, CI included, on the .NET 8 SDK: a newer SDK would compile with a newer C# version.
 
 Run from the repository root:
 
@@ -69,15 +70,20 @@ dotnet build OrbitFileManager.sln -c Release
 # 2. Run the automated xUnit tests (isolated in temporary directories)
 dotnet test OrbitFileManager.sln
 
-# 3. Launch in development mode
+# 3. UI checks with real windows, needs Git Bash (see tools/ui-harness/README.md)
+& "$env:ProgramFiles\Gitinash.exe" tools/ui-harness/runall.sh
+
+# 4. Launch in development mode
 dotnet run --project src/OrbitFileManager/OrbitFileManager.csproj
 
-# 4. Publish the single self-contained OrbitFileManager.exe (what releases ship)
+# 5. Publish the single self-contained OrbitFileManager.exe (what releases ship)
 dotnet publish src/OrbitFileManager/OrbitFileManager.csproj `
   -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true `
   -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=embedded `
   -o publish/OrbitFileManager
 ```
+
+Every push to `main` and every pull request runs `.github/workflows/ci.yml` on GitHub: the solution and the UI harness build with warnings as errors, and the unit tests run, except those marked `[Trait("Category", "Timing")]` (wall-clock budgets that a shared build machine cannot hold).
 
 Compression (`-p:EnableCompressionInSingleFile=true`) is deliberately off: it shrinks the exe from 155 to 69 MB, but the release zip is 63 MB either way, and it adds about 120 ms to every start and about 100 MB of memory.
 

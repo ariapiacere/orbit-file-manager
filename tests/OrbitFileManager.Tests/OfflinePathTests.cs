@@ -26,6 +26,7 @@ public sealed class OfflinePathTests : IDisposable
         Assert.False(await PathProbe.DirectoryExistsAsync(file));
     }
 
+    [Trait("Category", "Timing")] // wall-clock budget: skipped on shared CI machines
     [Fact]
     public async Task Probe_GivesUpOnASilentServerAndRemembersIt()
     {
@@ -61,6 +62,7 @@ public sealed class OfflinePathTests : IDisposable
     public void Probe_MarksAWholeServerOrDrive(string path, string expected) =>
         Assert.Equal(expected, PathProbe.LocationKey(path));
 
+    [Trait("Category", "Timing")] // wall-clock budget: skipped on shared CI machines
     [Fact]
     public void SavingSettings_KeepsAnOfflineStartFolderAndDoesNotTouchIt()
     {

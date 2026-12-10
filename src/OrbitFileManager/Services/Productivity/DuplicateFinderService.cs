@@ -70,7 +70,8 @@ public sealed class DuplicateFinderService
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 string root = PathValidator.NormalizePath(rawRoot);
-                if (string.IsNullOrWhiteSpace(root) || !Directory.Exists(root))
+                // A root Windows would open under another name ("rep." lists "rep") is not scanned.
+                if (string.IsNullOrWhiteSpace(root) || PathValidator.NeedsExtendedPath(root) || !Directory.Exists(root))
                     continue;
 
                 EnumerateFolderBySize(root, recursive, minSizeBytes, includeHidden, sizeGroups, visitedPaths, ref totalScanned, cancellationToken);
@@ -214,7 +215,7 @@ public sealed class DuplicateFinderService
             IgnoreInaccessible = true,
             RecurseSubdirectories = false,
             ReturnSpecialDirectories = false,
-            AttributesToSkip = FileAttributes.ReparsePoint
+            AttributesToSkip = 0 // links are skipped below; cloud folders and placeholders are not links
         };
 
         while (dirs.Count > 0)
@@ -224,12 +225,13 @@ public sealed class DuplicateFinderService
 
             try
             {
-                var enumerable = new FileSystemEnumerable<(bool IsDir, bool IsHidden, bool IsReparse, long Length, DateTime ModifiedUtc, string FullPath)>(
+                var enumerable = new FileSystemEnumerable<(bool IsDir, bool IsHidden, bool IsLinkOrOnlineOnly, long Length, DateTime ModifiedUtc, string FullPath)>(
                     current,
                     (ref FileSystemEntry entry) => (
                         entry.IsDirectory,
                         (entry.Attributes & FileAttributes.Hidden) != 0,
-                        (entry.Attributes & FileAttributes.ReparsePoint) != 0,
+                        // The attribute test first: only reparse points that are not online-only files are opened.
+                        (!entry.IsDirectory && IsOnlineOnly(entry.Attributes)) || FileLinks.IsLink(ref entry),
                         entry.IsDirectory ? 0L : entry.Length,
                         entry.LastWriteTimeUtc.UtcDateTime,
                         entry.ToFullPath()),
@@ -238,14 +240,17 @@ public sealed class DuplicateFinderService
                 foreach (var item in enumerable)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    if (item.IsReparse)
+                    // A link is never followed (no file counted twice, no loops). An online-only file is not read:
+                    // hashing it would download it.
+                    if (item.IsLinkOrOnlineOnly)
                         continue;
                     if (!includeHidden && item.IsHidden)
                         continue;
 
                     if (item.IsDir)
                     {
-                        if (recursive)
+                        // A name Windows rewrites ("rep.") would list its neighbour ("rep") a second time.
+                        if (recursive && !PathValidator.NeedsExtendedPath(item.FullPath))
                             dirs.Push(item.FullPath);
                         continue;
                     }
@@ -277,7 +282,7 @@ public sealed class DuplicateFinderService
         try
         {
             await using var fs = new FileStream(
-                filePath,
+                PathValidator.ForFileSystem(filePath), // 'rep.' must be read as itself, not as its neighbour 'rep'
                 FileMode.Open,
                 FileAccess.Read,
                 FileShare.ReadWrite | FileShare.Delete,
@@ -312,7 +317,7 @@ public sealed class DuplicateFinderService
         {
             using var sha256 = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             await using var fs = new FileStream(
-                filePath,
+                PathValidator.ForFileSystem(filePath), // 'rep.' must be read as itself, not as its neighbour 'rep'
                 FileMode.Open,
                 FileAccess.Read,
                 FileShare.ReadWrite | FileShare.Delete,
@@ -338,4 +343,10 @@ public sealed class DuplicateFinderService
             return null;
         }
     }
+
+    // FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: the content is not on this PC (an online-only cloud file).
+    private const FileAttributes RecallOnDataAccess = (FileAttributes)0x00400000;
+
+    private static bool IsOnlineOnly(FileAttributes attributes) =>
+        (attributes & (RecallOnDataAccess | FileAttributes.Offline)) != 0;
 }

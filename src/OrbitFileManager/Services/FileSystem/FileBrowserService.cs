@@ -38,6 +38,7 @@ public sealed class FileBrowserService
             {
                 bool ready = drive.IsReady;
                 string root = drive.RootDirectory.FullName;
+                NetworkPaths.Remember(root, drive.DriveType); // already read here, off the UI thread
                 string letter = root.TrimEnd(Path.DirectorySeparatorChar);
                 string volumeLabel = ready ? SafeGetVolumeLabel(drive) : string.Empty;
                 string defaultLabel = drive.DriveType switch
@@ -93,6 +94,16 @@ public sealed class FileBrowserService
             string normalized = PathValidator.NormalizePath(rawPath);
             if (string.IsNullOrWhiteSpace(normalized))
                 return new DirectoryLoadResult(false, string.Empty, [], "Folder path cannot be empty.");
+            // Windows would list another folder under this name ("rep." lists "rep"), so the tab would show one folder's
+            // items under another's path and act on them there.
+            if (PathValidator.NeedsExtendedPath(normalized))
+            {
+                // A typed path with a stray dot ("C:\Projects\Foo.") names nothing: say so, not "rename it".
+                if (!Directory.Exists(PathValidator.ToExtendedPath(normalized)))
+                    return new DirectoryLoadResult(false, normalized, [], $"The folder '{normalized}' does not exist or is disconnected.");
+                return new DirectoryLoadResult(false, normalized, [],
+                    $"The folder {PathValidator.CannotOpenReason(normalized)}. Rename it first: select it in its parent folder and press F2.");
+            }
 
             var dirInfo = new DirectoryInfo(normalized);
             if (!dirInfo.Exists)
@@ -122,7 +133,8 @@ public sealed class FileBrowserService
                     bool isHidden = (attrs & FileAttributes.Hidden) != 0;
                     bool isSystem = (attrs & FileAttributes.System) != 0;
                     bool isReadOnly = (attrs & FileAttributes.ReadOnly) != 0;
-                    bool isSymlink = (attrs & FileAttributes.ReparsePoint) != 0;
+                    // Only junctions and symbolic links are links; cloud placeholders and app aliases are not.
+                    bool isSymlink = FileLinks.IsLink(fsi.FullName, attrs);
 
                     if (!includeHidden && isHidden)
                         continue;
@@ -157,7 +169,7 @@ public sealed class FileBrowserService
                         TypeDescription = isSymlink ? $"{typeDesc} (Link)" : typeDesc,
                         CreatedTime = created,
                         ModifiedTime = modified,
-                        AttributesSummary = FileSizeFormatter.FormatAttributes(attrs),
+                        AttributesSummary = FileSizeFormatter.FormatAttributes(attrs, isSymlink),
                         Icon = icon
                     });
                 }
@@ -193,6 +205,10 @@ public sealed class FileBrowserService
     /// </summary>
     public SubfolderListing ListSubfolders(string directoryPath, bool includeHidden, bool includeSystem, CancellationToken cancellationToken)
     {
+        // Windows would list another folder under this name ("rep." lists "rep"); see LoadDirectoryAsync.
+        if (PathValidator.NeedsExtendedPath(directoryPath))
+            return SubfolderListing.Listed([]);
+
         try
         {
             var options = new EnumerationOptions
@@ -248,6 +264,9 @@ public sealed class FileBrowserService
     /// <summary>True when the folder has at least one subfolder that would be listed. A folder that cannot be read has none.</summary>
     public bool HasAccessibleSubdirectories(string directoryPath, bool includeHidden, bool includeSystem)
     {
+        if (PathValidator.NeedsExtendedPath(directoryPath))
+            return false;
+
         try
         {
             var options = new EnumerationOptions

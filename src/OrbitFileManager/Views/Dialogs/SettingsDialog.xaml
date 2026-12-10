@@ -147,7 +147,7 @@
                                                 Click="ClearTempFiles_Click" />
                                         <StackPanel>
                                             <TextBlock x:Name="TempSizeText" Text="Temporary files: measuring…" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" />
-                                            <TextBlock Text="Downloaded updates, cache and logs from earlier days. Favorites, settings and tabs are kept."
+                                            <TextBlock Text="Downloaded updates, logs from earlier days, unfinished saves and libraries of older builds. Favorites, settings and tabs are kept."
                                                        FontSize="11" Foreground="{DynamicResource TextMutedBrush}" TextWrapping="Wrap" Margin="0,2,0,0" />
                                         </StackPanel>
                                     </DockPanel>

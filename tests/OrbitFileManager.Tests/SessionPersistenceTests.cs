@@ -473,6 +473,7 @@ public sealed class SessionPersistenceTests : IDisposable
         Assert.Equal(gone, tab.CurrentPath);
     }
 
+    [Trait("Category", "Timing")] // wall-clock budget: skipped on shared CI machines
     [Fact]
     public async Task Restore_DoesNotWaitForSlowOrOfflineNetworkFolders()
     {

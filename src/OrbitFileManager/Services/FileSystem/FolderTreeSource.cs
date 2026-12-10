@@ -1,5 +1,5 @@
 using OrbitFileManager.Services.Settings;
-using System.Collections.Concurrent;
+using OrbitFileManager.Utilities;
 using System.IO;
 
 namespace OrbitFileManager.Services.FileSystem;
@@ -33,28 +33,11 @@ public interface IFolderTreeSource
 /// <summary>The real disk, with the user's hidden/system file settings read at the time of each call.</summary>
 public sealed class FileSystemFolderTreeSource(FileBrowserService browser, SettingsService settings) : IFolderTreeSource
 {
-    private readonly ConcurrentDictionary<string, bool> _networkDrives = new(StringComparer.OrdinalIgnoreCase);
-
     public SubfolderListing ListSubfolders(string path, CancellationToken cancellationToken) =>
         browser.ListSubfolders(path, settings.Current.ShowHiddenFiles, settings.Current.ShowSystemFiles, cancellationToken);
 
     public bool HasSubfolders(string path) =>
         browser.HasAccessibleSubdirectories(path, settings.Current.ShowHiddenFiles, settings.Current.ShowSystemFiles);
 
-    public bool IsNetworkPath(string path)
-    {
-        if (path.StartsWith(@"\\", StringComparison.Ordinal))
-            return true;
-
-        string? root = Path.GetPathRoot(path);
-        if (string.IsNullOrEmpty(root))
-            return false;
-
-        // GetDriveType answers from the local drive table; it does not contact the server.
-        return _networkDrives.GetOrAdd(root, r =>
-        {
-            try { return new DriveInfo(r).DriveType == DriveType.Network; }
-            catch { return false; }
-        });
-    }
+    public bool IsNetworkPath(string path) => NetworkPaths.IsNetwork(path);
 }

@@ -218,7 +218,7 @@ public partial class SettingsDialog : Window
 
         var confirm = new ConfirmActionDialog(
             "Clear Temp Files",
-            $"Delete {FileSizeFormatter.FormatBytes(before.Bytes)} of temporary files ({before.Files:N0} files): downloaded updates, cache and logs from earlier days?\n\nFavorites, settings and tabs are kept. Files in use are skipped.",
+            $"Delete {FileSizeFormatter.FormatBytes(before.Bytes)} of temporary files ({before.Files:N0} files): downloaded updates, logs from earlier days, unfinished saves and libraries of older builds?\n\nFavorites, settings and tabs are kept. Files in use are skipped.",
             "Clear",
             isDanger: false,
             _useDarkTitleBar)
@@ -239,7 +239,8 @@ public partial class SettingsDialog : Window
 
     private void Save_Click(object sender, RoutedEventArgs e)
     {
-        string normalizedPath = PathValidator.NormalizePath(DefaultPathBox.Text);
+        // Typed text gets %VARIABLES% expanded; the saved folder, unchanged, is taken literally.
+        string normalizedPath = PathValidator.ResolveTypedPath(DefaultPathBox.Text, _settings.DefaultStartPath);
         if (string.IsNullOrWhiteSpace(normalizedPath) || !Directory.Exists(normalizedPath))
         {
             PathErrorText.Text = "Default start folder must be an existing directory.";

@@ -175,78 +175,93 @@ public sealed class FileSearchService
                 continue;
             }
 
-            foreach (FileSystemInfo fsi in children)
+            try
             {
-                ct.ThrowIfCancellationRequested();
-                batch.HandOverIfWaiting();
-
-                FileAttributes attrs;
-                try { attrs = fsi.Attributes; } catch { continue; }
-
-                bool isDir = (attrs & FileAttributes.Directory) != 0;
-                bool isHidden = (attrs & FileAttributes.Hidden) != 0;
-                bool isReparse = (attrs & FileAttributes.ReparsePoint) != 0;
-
-                if (!request.IncludeHidden && isHidden)
-                    continue;
-
-                if (isDir && request.Recursive && !isReparse)
-                    dirQueue.Enqueue(fsi.FullName);
-
-                long size = 0;
-                if (!isDir && fsi is FileInfo fi)
+                foreach (FileSystemInfo fsi in children)
                 {
-                    try { size = fi.Length; } catch { }
-                }
+                    ct.ThrowIfCancellationRequested();
+                    batch.HandOverIfWaiting();
 
-                string ext = isDir ? string.Empty : fsi.Extension;
-                DateTime createdUtc = SafeDate(() => fsi.CreationTimeUtc);
-                DateTime modifiedUtc = SafeDate(() => fsi.LastWriteTimeUtc);
+                    FileAttributes attrs;
+                    try { attrs = fsi.Attributes; } catch { continue; }
 
-                var candidate = new SearchCandidate(
-                    fsi.Name,
-                    ext,
-                    fsi.FullName,
-                    isDir,
-                    isHidden,
-                    size,
-                    createdUtc,
-                    modifiedUtc);
+                    bool isDir = (attrs & FileAttributes.Directory) != 0;
+                    bool isHidden = (attrs & FileAttributes.Hidden) != 0;
+                    if (!request.IncludeHidden && isHidden)
+                        continue;
 
-                bool matched;
-                try
-                {
-                    matched = ast.Matches(in candidate, request.CaseSensitive, utcNow);
-                }
-                catch (RegexMatchTimeoutException)
-                {
-                    throw new InvalidOperationException("Search aborted: Regular expression timed out on input.");
-                }
-
-                if (matched)
-                {
-                    var (icon, typeName) = _shell.GetEntryMetadata(fsi.FullName, ext, isDir, largeIcon: false);
-                    batch.Add(new FileEntryItem
+                    // Never follow a link (junction, symbolic link); other reparse points such as cloud folders are searched.
+                    // Reading the reparse tag opens the item, so it is read only for folders to walk and for matches.
+                    bool? isLinkRead = null;
+                    if (isDir && request.Recursive)
                     {
-                        Name = fsi.Name,
-                        FullPath = fsi.FullName,
-                        Extension = ext,
-                        IsDirectory = isDir,
-                        IsHidden = isHidden,
-                        IsSystem = (attrs & FileAttributes.System) != 0,
-                        IsReadOnly = (attrs & FileAttributes.ReadOnly) != 0,
-                        IsSymbolicLink = isReparse,
-                        SizeBytes = isDir ? null : size,
-                        FormattedSize = isDir ? string.Empty : FileSizeFormatter.FormatBytes(size),
-                        TypeDescription = typeName,
-                        CreatedTime = createdUtc == DateTime.MinValue ? DateTime.MinValue : createdUtc.ToLocalTime(),
-                        ModifiedTime = modifiedUtc == DateTime.MinValue ? DateTime.MinValue : modifiedUtc.ToLocalTime(),
-                        AttributesSummary = FileSizeFormatter.FormatAttributes(attrs),
-                        Icon = icon
-                    });
+                        isLinkRead = FileLinks.IsLink(fsi.FullName, attrs);
+                        // A name Windows rewrites ("rep.") would list its neighbour ("rep") a second time.
+                        if (!isLinkRead.Value && !PathValidator.NeedsExtendedPath(fsi.FullName))
+                            dirQueue.Enqueue(fsi.FullName);
+                    }
 
-                    totalMatched++;
+                    long size = 0;
+                    if (!isDir && fsi is FileInfo fi)
+                    {
+                        try { size = fi.Length; } catch { }
+                    }
+
+                    string ext = isDir ? string.Empty : fsi.Extension;
+                    DateTime createdUtc = SafeDate(() => fsi.CreationTimeUtc);
+                    DateTime modifiedUtc = SafeDate(() => fsi.LastWriteTimeUtc);
+
+                    var candidate = new SearchCandidate(
+                        fsi.Name,
+                        ext,
+                        fsi.FullName,
+                        isDir,
+                        isHidden,
+                        size,
+                        createdUtc,
+                        modifiedUtc);
+
+                    bool matched;
+                    try
+                    {
+                        matched = ast.Matches(in candidate, request.CaseSensitive, utcNow);
+                    }
+                    catch (RegexMatchTimeoutException)
+                    {
+                        throw new InvalidOperationException("Search aborted: Regular expression timed out on input.");
+                    }
+
+                    if (matched)
+                    {
+                        bool isLink = isLinkRead ?? FileLinks.IsLink(fsi.FullName, attrs);
+                        var (icon, typeName) = _shell.GetEntryMetadata(fsi.FullName, ext, isDir, largeIcon: false);
+                        batch.Add(new FileEntryItem
+                        {
+                            Name = fsi.Name,
+                            FullPath = fsi.FullName,
+                            Extension = ext,
+                            IsDirectory = isDir,
+                            IsHidden = isHidden,
+                            IsSystem = (attrs & FileAttributes.System) != 0,
+                            IsReadOnly = (attrs & FileAttributes.ReadOnly) != 0,
+                            IsSymbolicLink = isLink,
+                            SizeBytes = isDir ? null : size,
+                            FormattedSize = isDir ? string.Empty : FileSizeFormatter.FormatBytes(size),
+                            TypeDescription = typeName,
+                            CreatedTime = createdUtc == DateTime.MinValue ? DateTime.MinValue : createdUtc.ToLocalTime(),
+                            ModifiedTime = modifiedUtc == DateTime.MinValue ? DateTime.MinValue : modifiedUtc.ToLocalTime(),
+                            AttributesSummary = FileSizeFormatter.FormatAttributes(attrs, isLink),
+                            Icon = icon
+                        });
+
+                        totalMatched++;
+                    }
                 }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // A folder that stops listing halfway (a cloud folder whose sync app is not running, a share that
+                // dropped) is skipped; the matches found so far stay and the rest of the search goes on.
             }
 
             batch.HandOverIfWaiting();

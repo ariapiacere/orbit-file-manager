@@ -338,10 +338,14 @@ public partial class MainWindow : Window
 
     private void FavoritesSection_Drop(object sender, DragEventArgs e)
     {
+        // Favorites only point at the folders, so the source is told Link. Never leave WPF's default answer, which
+        // includes Move: a source would take that as "delete your originals".
+        e.Effects = DragDropEffects.None;
         if (e.Data.GetDataPresent(DataFormats.FileDrop) &&
             e.Data.GetData(DataFormats.FileDrop) is string[] paths)
         {
             _ = _viewModel.DropPathsIntoFavoritesAsync(paths);
+            e.Effects = DragDropEffects.Link;
             e.Handled = true;
         }
     }

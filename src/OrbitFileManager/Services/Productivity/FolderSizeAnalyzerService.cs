@@ -44,6 +44,16 @@ public sealed class FolderSizeAnalyzerService
         CancellationToken cancellationToken = default)
     {
         string normalizedRoot = PathValidator.NormalizePath(folderPath);
+
+        // Windows would list a neighbour instead ('rep.' lists 'rep'), so its size would be another folder's. Checked
+        // first: the plain existence check below would look for the neighbour, and a lone 'rep.' would read as missing.
+        if (!string.IsNullOrWhiteSpace(normalizedRoot) && PathValidator.NeedsExtendedPath(normalizedRoot))
+        {
+            if (!Directory.Exists(PathValidator.ToExtendedPath(normalizedRoot)))
+                throw new DirectoryNotFoundException($"Directory not found: '{folderPath}'.");
+            throw new IOException($"{PathValidator.CannotOpenReason(normalizedRoot)}. Rename it first.");
+        }
+
         if (string.IsNullOrWhiteSpace(normalizedRoot) || !Directory.Exists(normalizedRoot))
             throw new DirectoryNotFoundException($"Directory not found: '{folderPath}'.");
 
@@ -65,11 +75,11 @@ public sealed class FolderSizeAnalyzerService
 
             try
             {
-                var topEnumerable = new FileSystemEnumerable<(bool IsDir, bool IsReparse, string Name, string FullPath, long Length)>(
+                var topEnumerable = new FileSystemEnumerable<(bool IsDir, bool IsLink, string Name, string FullPath, long Length)>(
                     normalizedRoot,
                     (ref FileSystemEntry entry) => (
                         entry.IsDirectory,
-                        (entry.Attributes & FileAttributes.ReparsePoint) != 0,
+                        entry.IsDirectory && FileLinks.IsLink(ref entry),
                         entry.FileName.ToString(),
                         entry.ToFullPath(),
                         entry.IsDirectory ? 0L : entry.Length),
@@ -78,8 +88,8 @@ public sealed class FolderSizeAnalyzerService
                 foreach (var item in topEnumerable)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    if (item.IsReparse)
-                        continue;
+                    if (item.IsLink)
+                        continue; // a junction's target is counted where it really is
 
                     if (item.IsDir)
                         topLevelFolders.Add(item.FullPath);
@@ -112,7 +122,10 @@ public sealed class FolderSizeAnalyzerService
                 string subName = Path.GetFileName(subDir.TrimEnd(Path.DirectorySeparatorChar));
                 statusProgress?.Report($"Calculating size ({idx}/{topLevelFolders.Count}): {subName}...");
 
-                var (bytes, files, folders, subSkipped) = ComputeSubtreeTotals(subDir, cancellationToken);
+                // Such a folder is listed, but not measured: Windows would measure its neighbour ('rep.' as 'rep').
+                var (bytes, files, folders, subSkipped) = PathValidator.NeedsExtendedPath(subDir)
+                    ? (0L, 0, 0, 1)
+                    : ComputeSubtreeTotals(subDir, cancellationToken);
                 grandTotalBytes += bytes;
                 grandTotalFiles += files;
                 grandTotalFolders += folders;
@@ -178,11 +191,11 @@ public sealed class FolderSizeAnalyzerService
 
             try
             {
-                var enumerable = new FileSystemEnumerable<(bool IsDir, bool IsReparse, long Length, string FullPath)>(
+                var enumerable = new FileSystemEnumerable<(bool IsDir, bool IsLink, long Length, string FullPath)>(
                     current,
                     (ref FileSystemEntry entry) => (
                         entry.IsDirectory,
-                        (entry.Attributes & FileAttributes.ReparsePoint) != 0,
+                        entry.IsDirectory && FileLinks.IsLink(ref entry),
                         entry.IsDirectory ? 0L : entry.Length,
                         entry.ToFullPath()),
                     options);
@@ -190,13 +203,18 @@ public sealed class FolderSizeAnalyzerService
                 foreach (var item in enumerable)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    if (item.IsReparse)
+                    if (item.IsLink)
                         continue;
 
                     if (item.IsDir)
                     {
                         folders++;
-                        stack.Push(item.FullPath);
+                        // A name Windows rewrites ("rep.") would count its neighbour ("rep") a second time: it is
+                        // counted as a folder that could not be measured instead.
+                        if (!PathValidator.NeedsExtendedPath(item.FullPath))
+                            stack.Push(item.FullPath);
+                        else
+                            skipped++;
                     }
                     else
                     {

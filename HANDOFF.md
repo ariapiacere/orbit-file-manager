@@ -1,5 +1,296 @@
 # Engineering Handoff — Orbit File Manager (For Claude)
 
+## 2026-12-10 (after 1.3.4) — Batch 0 + safety batch 1.3.5: drops, file identity, links, deletes, names
+
+From the review plan: Batch 0 (CH3 harness + CI, X1 drops) and the data-safety items SE1, DA3, GX1, DA6, DA8, CH6.
+1.3.4 is released; this is 1.3.5.
+
+**Batch 0**
+- **CH3.** The UI harness now lives in `tools/ui-harness/` (`OrbitHarness.csproj`, not in the .sln; `runall.sh` runs
+  every mode; `README.md` lists modes and side effects). `.github/workflows/ci.yml` builds the solution and the
+  harness with `-warnaserror` and runs the unit tests with `--filter "Category!=Timing"`. Tests with wall-clock
+  budgets carry `[Trait("Category", "Timing")]` (FolderTree x2, OfflinePath x2, SearchSession x1, SessionPersistence
+  x1, Phase6 x1). `global.json` pins the .NET 8 SDK for every build, CI included. `copyrepro` needs
+  `REPRO_LEFT/RIGHT/PICK` env vars (no project paths in the repo). The harness build writes `portable.txt` next to its
+  exe (`KeepHarnessDataPortable` target) and `Main` refuses to start without it: the first runs from the repo had no
+  marker, so the app used `%LOCALAPPDATA%\OrbitFileManager` (from a shell inside the Claude app, Windows redirects
+  that to the Claude package's `LocalCache`, so only test data landed there), `runall.sh` reset the wrong session file
+  and `treeperf` read "saved nothing".
+- **X1. Drops answered the source wrongly.** WPF leaves `DragEventArgs.Effects` at the source's allowed effects, so
+  an unset drop answered Copy|Move|Link. For a move that Orbit performs itself (its queue), a source that sees Move
+  deletes its originals ("unoptimized move"). `BrowserPaneControl.AnswerDropSource`: nothing queued → None; copy →
+  Copy; move → None (plus `"Performed DropEffect"` = None, which only an in-process source receives). Favorites
+  dock → Link. Harness mode
+  `dropresult` does real OLE drags (moves the mouse) and checks the answers.
+
+**1.3.5 safety fixes**
+- **SE1. Paths are literal.** `NormalizePath` no longer expands `%VARS%`, and a fully qualified path without
+  empty/`.`/`..` segments no longer goes through `Path.GetFullPath` (`TryKeepLiteral`), so `nul`, `rep.` and
+  `trail ` stay themselves (GetFullPath turned `…\nul` into `\\.\nul` and `rep.` into its neighbour `rep`; deleting
+  or moving `rep.` hit `rep`). Typed text only: `ExpandUserInput` (and GetFullPath when the result has `~`, for 8.3
+  names in %TEMP%) via `ResolveTypedPath(typed, untouchedValue)` at the address bar, Folder Size, Duplicate Finder
+  and Settings. `GetParentDirectoryPath` uses `Path.GetDirectoryName`. `ForFileSystem` / `ToExtendedPath` /
+  `NeedsExtendedPath` give the `\\?\` form when Windows would rewrite the path (asked of GetFullPathNameW, see the
+  review section below; the first version used a fixed device-name list): permanent
+  delete, rename and batch rename work on such names; the Recycle Bin refuses them (the shell cannot take `nul`
+  and recycles `rep` for `rep.`), and the queue fails such sources, nested names and destinations with a message
+  before changing anything. Full copy/move support would need every source- and destination-side call prefixed at
+  once (a half fix sent data to the NUL device in a probe) — deferred.
+- **DA3. Same item under another spelling.** `Utilities/FileIdentity` (volume serial + file id, FileIdInfo with
+  ByHandle fallback; `Same` compares low 32-bit serial and low 64-bit id when one side fell back; `Chain` walks the
+  ancestors of the written and the resolved path). `Services/FileOperations/SamePlace` (per job, queue thread only,
+  ids cached): same folder by identity → move Skipped, copy " - Copy"; target name held by the same item (hard link,
+  destination junction to the source) → same; destination inside the source → "into itself"; existing target
+  folder that is a link into the source → "into itself"; merge into a destination subfolder that links back into
+  the source → IOException (source kept when copying; a same-drive merge moves item by item, so what went before
+  the stop is already in the destination, and the message says so); before deleting a copied source folder
+  `SameItem(source, dest)` → throw.
+  Unknown ids (some NAS) keep the text rules and log one warning per job. Probes before the fix lost data with a
+  subst alias, `\\localhost\C$`, a destination junction to the source, and a merge through a junction.
+- **GX1. Only real links are links.** `Utilities/FileLinks`: a reparse point is a link only when its tag has the
+  name-surrogate bit (`FILE_ATTRIBUTE_TAG_INFO`, same rule as .NET's recursive delete); unreadable tag = link.
+  Cloud placeholders, dedup files and app aliases are now copied, moved, searched, counted, sized and deleted as
+  content (they were skipped, copied as empty folders, or failed to delete). `CountTree`/`MeasureWorkload` use a
+  `FileSystemEnumerable` that never recurses through links and swallow enumeration errors (progress only).
+  Duplicate Finder skips online-only files (RecallOnDataAccess/Offline) so a scan downloads nothing. 'L' and
+  "(Link)" only for links (`FormatAttributes(attrs, isLink)`). `Utilities/NativeFile` holds the shared Win32 calls.
+- **DA6. Permanent delete stopped halfway.** `ClearReadOnlyAttributesRecursively` used `new EnumerationOptions()`,
+  which skips Hidden|System, so a git repo's read-only objects under hidden `.git` failed after the work files were
+  gone. `Services/FileOperations/FileDeleter.DeleteTree/DeleteFile` (from the queue's old private copies, `\\?\`
+  paths, link root and nested links removed as links, cancellation per entry) is used by both delete and the queue.
+- **DA8. Clear Temp Files only removes Orbit's own files**: update downloads, dated `orbit-yyyyMMdd.jsonl` before
+  today, `*.json.tmp` / `.write_probe_*.tmp` in Data older than a minute, old extraction folders. The Cache folder
+  (Orbit never writes there) is not touched. Texts updated in Settings and README.
+- **CH6. One network rule.** `Utilities/NetworkPaths` (UNC or `DriveType.Network`, cached per letter, only definite
+  answers cached; `Reset` on F5 and on drive changes; `Remember` seeded by the drive list). Replaces the copies in
+  FolderTreeSource, BrowserTabViewModel and FavoritesService. Delete: `AnyOnNetworkAsync` (now
+  `AnyWithoutRecycleBinAsync`, which adds removable drives: see the third review below; time limit, timeout =
+  network) makes mapped drives permanent like UNC, with the note "Network locations (shared folders and mapped
+  drives) have no Recycle Bin."; `FileOperationService` refuses to recycle a network path (injectable classifier for
+  tests); `FileOperationResult.RecycledCount/PermanentlyDeletedCount` and `DeleteSummary` make the status say what
+  happened (a removed junction is not "moved to the Recycle Bin"); a cancelled delete says "Delete stopped: N of M".
+  Duplicate Finder follows the same rule.
+
+**After an adversarial review of the batch (5 areas, each finding re-checked by a skeptic)**
+- **Unknown ids no longer change behaviour for the worse.** `SamePlace` and `FileIdentity.SameItem` fall back to the
+  path Windows resolves both sides to (`ResolvedPath`, GetFinalPathNameByHandleW: a mapped drive becomes its
+  `\\server\share` path); equal resolved paths = same, different = still unknown (hard links). `MoveByRenaming` only
+  leaves the one-step rename on a definite "same place" (`== true`): with `!= false`, a FAT drive root (file id 0)
+  turned every folder move there into a file-by-file copy that could stop halfway.
+- **Last guards before deleting a source:** a moved top-level file is not deleted when it is the destination file
+  (`TransferFileWithProgress`), and a merge stops when an existing real target subfolder is the source itself (merging
+  `root\a\x\x` into `Q:\a` = `root\a`, with Q: a subst of root, reached the source as `Q:\a\x\x` and deleted a nested
+  file that had only been copied into the source). `IsLinkOrStop` (`FileLinks.TryIsLink`): a folder whose link state
+  cannot be read stops its item instead of being recreated as an empty link and then deleted as a real folder.
+- **Which names need `\\?\` is asked of Windows** (`NativeFile.FullPathName` = GetFullPathNameW, short names kept):
+  Windows 11 rewrites only a bare `nul` and names ending with a dot (any folder) or a space (last name), so `con.h`,
+  `aux.c` and a folder `prn` are ordinary again (the fixed list refused to recycle or copy them); Windows 10 still
+  rewrites them and Orbit follows. `NormalizePath` collapses a doubled separator (`C:\\x`).
+- **A folder Windows would open under another name** (`rep.` opens `rep`) is not opened (`LoadDirectoryAsync`
+  answers "Rename it first"), has no children in the tree, and search, Folder Size and Duplicate Finder do not walk
+  into it (they listed `rep` twice).
+- Search skips a folder whose listing fails halfway (a cloud folder whose sync app is not running) instead of failing
+  the whole search, and reads reparse tags only for folders it walks and for matches. Duplicate Finder tests
+  online-only before opening anything. `CountTree` creates its enumerable inside the try.
+- Delete: `_deleteStarting` is set before the first await (a second Delete during the network check asked twice);
+  Duplicate Finder disables its button before the await. A permanent folder delete stopped by an error or Stop
+  reports "was only partly deleted (N items inside are gone for good)" (`FileDeleter.DeleteTree` `itemRemoved`,
+  `FileOperationResult.PartlyDeletedNames`). `\\?\` is taken out of delete error messages. "No items were deleted"
+  instead of "Moved 0 items to the Recycle Bin".
+- Logs are named with the invariant (Gregorian) calendar; Clear Temp Files reads old names written with Thai
+  settings (`orbit-25691124.jsonl`, Buddhist year) in the current culture. Tab pills got a DragOver handler (the
+  cursor judged copy/move by the active tab's folder). "Performed DropEffect" only reaches in-process sources: WPF
+  refuses SetData on another program's data object, so the None answer is what protects the source's originals.
+- Harness: fixture names neutral (no brand-like names in a public repo); `dropresult` puts the window on screen and
+  away from the drag source (after `fitcolumns` left it 1420 px wide its drops landed on other windows), brings it
+  to the front before each drag and fails a check naming the window that covers the drop point; `runall.sh` only
+  sets DOTNET_ROOT for a per-user .NET (PATH gets the `cygpath -u` form: "C:" split it, so a repo on another drive
+  found no dotnet); `.gitattributes` keeps `*.sh` LF.
+
+**After a second review of those fixes (3 areas, skeptic per area; 9 confirmed, all fixed)**
+- **Copies of a volume:** a sector clone, a mounted backup image or a shadow copy keeps the serial and file ids of
+  the volume it copies, so restoring from one into the live folder was refused as "into itself" (or skipped).
+  `FileIdentity.Volume` = the device the handle is on (`GetFinalPathNameByHandleW` VOLUME_NAME_NT|FILE_NAME_OPENED,
+  no server round trip), or the `@GMT-…` part of a Previous Versions path on a share; two known, different volumes
+  are never the same item. Null for shares (`\\localhost\C$` and C: are one volume under two devices).
+- A same-drive merge that stops on a guard, an unreadable link state or an unsupported nested name says "what was
+  moved before this point is already in the destination" (`Stopped(movedSome)`), not just "Nothing was deleted".
+- Names Windows rewrites: Duplicate Finder reads each candidate by its `\\?\` form (`rep.` was hashed as `rep`, so
+  two different files formed a group and one could be deleted); New Folder / New Text File in a tab left on `rep.`
+  are refused (they landed in `rep`); Folder Size refuses a `rep.` root and lists a top-level `rep.` unmeasured
+  (it measured `rep` twice); the "Rename it first" message names the folder at fault (`PathValidator.RewrittenName`)
+  and a typed path with a stray dot that names nothing says "does not exist". `ExpandUserInput` no longer expands
+  8.3 names on a share (GetLongPathNameW on the UI thread waited for an offline server).
+- Delete status: a folder that Stop left half deleted is reported even when another item failed ("Delete stopped
+  with 1 error(s)… 'B' was partly deleted…"); "No items were fully deleted" when only partly deleted folders remain.
+
+**After a third review (3 areas, skeptic per area; 9 confirmed, all fixed)**
+- **Snapshot names:** only a segment that starts with the full token (`@GMT-2026.12.01-10.00.00`, what the SMB client
+  reads as a snapshot) marks a Previous Versions path. A real folder `@GMT-notes` reached through `\\localhost\C$`
+  was taken for a snapshot, so a move from the share into the same folder replaced the file with itself and deleted
+  it. Only `\Device\HarddiskVolume…` devices count as volumes (probed: a mapped drive and `\\localhost\C$` both
+  report `\Device\Mup`); any other device leaves it to the ids.
+- **No Recycle Bin on removable drives:** `NetworkPaths` caches the drive type; `HasNoRecycleBin` = network or
+  `DriveType.Removable` (USB flash drives, memory cards), `AnyWithoutRecycleBinAsync` replaces `AnyOnNetworkAsync`
+  (its UNC shortcut no longer catches `\\?\C:\`). Delete and Duplicate Finder ask there as for a permanent delete and
+  count it as one (Windows deleted for good after its own prompt while Orbit said "Moved to the Recycle Bin");
+  `FileOperationService(hasNoRecycleBin:)` refuses a recycle there. `IsNetwork` (watchers, tree) is unchanged.
+- Messages name the folder at fault and check the literal folder exists (`PathValidator.CannotOpenReason`): New
+  Folder/New Text File, Folder Size (root and the typed-path check) and Duplicate Finder (which no longer scans the
+  neighbour of a `rep.` root). Folder Size counts a nested `rep.` as "could not be measured" (was left out silently;
+  the text said "restricted"). `NormalizePath` resolves a network path with `~` as text (GetFullPathNameW), so a
+  typed `\\server\share\OLD~1\..` no longer asks the server on the UI thread.
+- The status note for a folder that Stop left half deleted no longer matches error texts by name (that missed it
+  when another item had the same name); see the fourth review for the final rule.
+- `runall.sh` finds dotnet on PATH, in DOTNET_ROOT or in `%LOCALAPPDATA%\Microsoft\dotnet`, and points DOTNET_ROOT at
+  the dotnet that builds the harness (a per-user .NET needs it; only a folder with `host\fxr` is used).
+- Not done (judged low): DFS links (no name-surrogate bit) are walked like folders, as the Windows shell does.
+  Listing a large cloud folder opens each reparse file once for its tag. A same-drive merge cannot promise "source
+  kept" without a second walk of the tree before the first rename. A snapshot reached through a drive mapped inside
+  it has no token in its path and is compared by ids (the safe side: same → skipped).
+
+**After a fourth review (3 areas, skeptic per area; 8 confirmed, all fixed)**
+- The snapshot token takes ASCII digits only (`[0-9]`): `\d` also matched Thai and fullwidth digits, and a folder
+  named with those is an ordinary folder through the share (same loss as `@GMT-notes`).
+- A user's known folder (Desktop, Documents, Pictures, Music, Videos, Downloads, Favorites, Contacts, Links, Saved
+  Games, Searches) moved to a share or a removable drive keeps its Recycle Bin, as in Explorer:
+  `NetworkPaths.HasNoRecycleBin` excludes paths under them (SHGetKnownFolderPath, re-read on `Reset`).
+- Del on a typed `\\?\C:\…` path recycles through the plain path when that names the same item (the shell takes no
+  `\\?\`, error 0x7C); otherwise "the Recycle Bin cannot take" it.
+- Folder Size checks a rewritten root before the plain existence check: a lone `lonely.` read as "not found".
+- The delete status names every folder left partly deleted, by an error or by Stop (`DeleteSummary.PartlyDeletedNote`,
+  three names then a count); the error dialog says "...and N more error(s)" past ten.
+- `tools/ui-harness/dotnet-env.sh` (sourced by `runall.sh`, and documented for running one mode) finds dotnet on
+  PATH, in DOTNET_ROOT or in `%LOCALAPPDATA%\Microsoft\dotnet`, and sets DOTNET_ROOT only for that per-user install
+  (pointing it at a machine-wide folder would send the x64 harness to an x86 or arm64 .NET).
+
+**After a fifth review (3 areas, skeptic per area; 5 confirmed, all fixed)**
+- Known folders are read with KF_FLAG_DONT_VERIFY: without it Windows checks each folder exists, which waits about
+  20 s for an offline server when Documents is redirected to one, on the UI thread on the first delete.
+- `AnyWithoutRecycleBinAsync` asks every path, share paths too: a UNC path was answered "no Recycle Bin" before the
+  known-folder rule ran (a redirected Documents is a UNC path), and one path per drive was sampled although two
+  paths on one drive can now differ.
+- The snapshot token is read only after the share or drive root of a network path (`FileIdentity.SnapshotTokenOf`):
+  a local folder named with a token before a link to a share made the live share item look like a snapshot, and a
+  move then deleted the only copy (needs admin or Developer Mode to create the link; tested as a pure function).
+- `\\.\C:\x` and `\\.\UNC\server\share` are the plain paths to Windows, which rewrites them the same way (`rep.`
+  opens `rep`): `PathValidator.PlainFormOfDevicePath`, used by NormalizePath, NeedsExtendedPath, ToExtendedPath and
+  the network rule. Real devices (`\\.\PhysicalDrive0`) are left alone.
+- Harness `offline`: Windows remembers a failed server and then answers "not found" at once; when it does, the
+  "not asked again" check only checks the stall (nothing was slow, so Orbit has nothing to remember).
+
+**After a sixth review (3 areas, skeptic per area; 5 confirmed, all fixed)**
+- Every other `\\.\` path (`\\.\Volume{…}\x`, `\\.\GLOBALROOT\…`) is rewritten by Windows too: `NeedsExtendedPath`
+  asks it like a plain path, and `ToExtendedPath` gives `\\?\` + the rest. Shift+Del of `rep.` through
+  `\\.\Volume{…}` deleted `rep`.
+- Del refuses a `\\?\` or `\\.\` path the shell cannot take (a volume or device path) with "use Delete Permanently
+  (Shift+Del)" instead of the shell's error 0x7C.
+- `FileOperationService` takes the shell's recycle step as a parameter (`shellRecycle`); the unit test that recycled
+  a real folder on every run now passes a fake, so tests leave nothing in the Recycle Bin.
+- Harness `offline`: when Windows answers within Orbit's time limit, the "not asked again" part is logged as `SKIP`
+  (and counted as `skip=` in the summary) instead of passing untested.
+- Harness README: `%TEMP%\orbit-big` is a fixture cache kept between runs (about 150 MB), not removed per mode.
+
+**After a seventh review (3 areas, skeptic per area; 5 confirmed, all fixed)**
+- Copy/move checks the destination name too: from a tab opened as `\\?\C:\…`, `rep.` listed as itself, but the
+  plain destination path was rewritten, so the copy was skipped ("rep" was there) or landed on `rep`, and a move then
+  deleted the only `rep.`. The queue refuses such an item (top level and inside folders) and deletes nothing.
+- A name made only of spaces is kept literally (`TryKeepLiteral`): resolving dropped it, so Del, Shift+Del and
+  rename acted on its parent folder (older than this batch; a NAS, WSL or an archive tool can create such names).
+- Renaming a folder named `rep.` (as Orbit advises) failed with "Move will not work across volumes": rename and
+  batch rename now give both sides the same `\\?\` form.
+- Harness: `treeperf` removes `%USERPROFILE%\orbit-tree-test` in a `finally` (it is in the profile because the tree
+  hides AppData); README rows for `offline` and `search` now list what they really check.
+
+**After an eighth review (3 areas, skeptic per area; 3 confirmed, all fixed)**
+- A copy-then-delete move (to another drive) of a case-sensitive folder (WSL, or `fsutil file setCaseSensitiveInfo`)
+  holding `a.txt` and `A.txt` skipped the second (the first's copy answered for it), then deleted the source (older
+  than this batch). `TransferTree` now stops on names that differ only by letter case, and on any file that is
+  already in a destination folder the job just made (a short 8.3 alias, another program) instead of skipping it.
+- Batch rename undo checked the old names through the plain path, so `rep.` beside `rep`, or a name of spaces (its
+  parent), read as "now exists in the folder" and the undo was refused for the whole session.
+- Harness `treeperf` clears a `retry-away` folder left by a run stopped during its retry step.
+
+**After a ninth review (2 areas, skeptic per area; 2 confirmed, both fixed)**
+- The case check stopped every pair of names that differ only by case, also where the destination is
+  case-sensitive and keeps both (copies between WSL or `setCaseSensitiveInfo` folders worked before). It now stops
+  only when the destination really makes one item of them: the second name already exists there and is the same item
+  as the first (`FileIdentity.SameItem`).
+- A real folder named like a short name (`LONGFO~1`) was poured into `longfoldername` (whose short name it is in the
+  destination), and a move then deleted the source. A name with `~` that is another item's short name in the
+  destination stops the item, and without Replace a folder already in the new destination stops it too.
+- Found by the harness (`clipboard` failed now and then under load; the bug was older than this batch): a copy into
+  folder X that finished while the tab was opening another folder reloaded X (`CurrentPath` is still X during the
+  load), which cancelled the other load and brought the tab back. `RefreshAsync` while the tab is loading another
+  folder now asks for one reload after that load (`_refreshAfterLoad`): the new folder with any setting changed
+  meanwhile (hidden files, F5), or the old folder again if the new one could not open.
+
+**After a tenth review (2 lenses, skeptic per lens; 1 confirmed, fixed)**
+- With Replace into a case-sensitive folder, a name differing only by case from an earlier, different item returned
+  before the short-name test: a file `longfo~1` followed by a folder `LONGFO~1` merged that folder into an existing
+  `longfoldername`. The short-name test now always runs.
+
+**After an eleventh review (2 areas, skeptic per area; 2 confirmed in the tab-reload fix, both fixed)**
+- The reload put off while another folder opened ran after a failed open and cleared that open's error banner
+  about 0.35 s later. (First fixed by keeping another folder's error through every reload; replaced in the
+  thirteenth review, see there.)
+- A put-off reload was lost when a newer open replaced the first and failed (each load reset `_refreshAfterLoad`).
+  `_reloadIfOpenFails` keeps it until a load of the folder on screen or any successful open.
+
+**After a twelfth review (2 lenses, skeptic per lens; 2 confirmed, both fixed)**
+- Keeping another folder's error through reloads also kept it through F5, re-opening the folder from the address bar
+  or tree, and Enter: the banner could not be cleared without leaving the folder. (First fixed by clearing it on those
+  actions; replaced in the thirteenth review.)
+- A watcher change in the folder on screen during another folder's open was dropped (older than this batch), so a
+  failed open left a stale list. It now sets `_reloadIfOpenFails` (a reload only if the open fails).
+
+**After a thirteenth review (2 areas, skeptic per area; 3 confirmed, all fixed)**
+- The kept banner also stayed after the user fixed its cause in the folder on screen (the rename it asks for, or
+  creating the missing folder): those reloads kept it too. Final rule instead of the two earlier ones: only the one
+  reload a failed open itself puts off keeps that open's message (`_keepErrorThroughReload`, set in the failure branch
+  when that reload is scheduled, consumed by the next load). Every other load clears it as at HEAD (rename, new
+  folder, watcher, F5, opening it again), so the F5 special case in `MainViewModel` is gone again.
+- Harness README listed Back/Forward and quick filter under `smallfixes`; that mode does not check them (unit tests
+  in `HistoryFilterClipboardIconTests` do).
+- The harness line below claimed a full pass that the full run after round 12 did not have: `offline` failed its
+  address-bar stall check once (440 ms, limit 300) on the first navigation of a fresh process right after the other
+  modes (alone: 22-36 ms). `OfflineTest` now navigates to a local folder before its stall checks.
+
+**After a fourteenth review (2 areas, skeptic per area; 1 confirmed, fixed)**
+- A same-folder load started inside the 350 ms debounce (a network folder's 5 s poll) used up the keep flag, and the
+  scheduled reload then cleared the banner anyway. The load that uses the flag now cancels the scheduled reload (it
+  lists the folder after every change seen so far; later changes set `_refreshAfterLoad` as usual).
+
+**After a fifteenth review (2 lenses: the cancel, and a fresh end-to-end look at the reload design; 3 found, 0
+confirmed)** - the review loop ends here. Refuted: a debounce already fired and queued on the dispatcher can still
+clear the kept message (sub-millisecond window on a 5 s poll, same outcome as HEAD); two notes that the "replaced"
+check in `KeepsItsMessageOnce` relies on the 350 ms debounce (as the other `ReloadScheduled` checks do).
+
+**Before the release (audit of everything going public: names and secrets, CI on a GitHub runner, commit contents;
+each finding checked by a second reviewer)**
+- `fitcolumns` fixture names are now plainly made up (long names are all the test needs).
+- `global.json` pins SDK 8.0.425 (`rollForward: latestFeature`) and `ci.yml` installs it from there. Without it the
+  runner's newest SDK compiles with C# 14, which binds `array.Reverse()` to the in-place Span overload (void), so
+  `SettingsAndNavigationTests` stopped compiling; that line now calls `Enumerable.Reverse` anyway.
+- The tab's refresh debounce is an instance field (`_refreshDebounce`, 350 ms); the navigation tests' `NewTab` sets it
+  to a minute, so `ReloadScheduled` no longer races the debounce on a slow machine. The `NetworkPaths` local-folder
+  checks pass a 30 s timeout (a starved thread pool read as "no Recycle Bin"); the 1500-files load test is Timing.
+- The harness builds for `$(OrbitTargetFramework)` without the framework in its output path: the exe is
+  `tools/ui-harness/bin/Debug/OrbitHarness.exe` and its data `bin/Debug/Data`, so switching to net10 needs no path
+  changes. README runs it from PowerShell through Git Bash.
+
+**Tests:** 431 unit tests (246 before the batch); the snapshot-digit, lone-dotted-root, snapshot-name, short-name,
+every-path, link-token, device-path, prefixed-tab move, folder rename, spaces-name, case-clash, case-sensitive copy,
+short-name folder, short name after a case variant, tab-reload race, put-off reload, banner kept once,
+watcher-during-open and undo tests were checked to fail without their fixes (the case tests return early where
+`fsutil` cannot set case sensitivity, the short-name test where the volume has no 8.3 names). **Harness:** last full
+run of `runall.sh` (before the release, from the new output path, nothing else running): 25 of 25 modes clean, 298
+PASS checks, no SKIP; `pathsafety` new; `smallfixes` checks the put-off reload, its kept banner and a
+later F5 (fails without the keep rule).
+
+**Pitfall (Bash tool):** inside a heredoc, `\\` sometimes reaches the program as `\`. Use the Edit tool for any
+edit that contains backslashes, and grep the result.
+
 ## 2026-12-09 (after 1.3.3) — Five small fixes: Back/Forward history, keys, cut and paste, quick filter, icon cache
 
 Found during the improvement-plan survey. 1.3.3 is released; this is not.

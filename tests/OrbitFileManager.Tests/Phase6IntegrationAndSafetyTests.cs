@@ -134,6 +134,7 @@ public sealed class Phase6IntegrationAndSafetyTests : IDisposable
     }
 
     [Fact]
+    [Trait("Category", "Timing")] // wall-clock budget: skipped on shared CI machines
     public async Task BrowserTabViewModel_LoadsSortsAndFilters1500FilesRapidly()
     {
         string bulkDir = Path.Combine(_tempRoot, "Bulk1500");

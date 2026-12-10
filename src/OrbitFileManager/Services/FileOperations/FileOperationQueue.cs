@@ -7,6 +7,7 @@ using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.IO;
+using System.IO.Enumeration;
 using System.Threading.Channels;
 using System.Windows;
 using System.Windows.Threading;
@@ -326,6 +327,18 @@ public sealed class FileOperationQueue : ObservableObject, IDisposable
             RecalculateActiveCount();
         });
 
+        if (PathValidator.NeedsExtendedPath(job.DestinationDirectory))
+        {
+            UpdateJob(job, () =>
+            {
+                job.Errors.Add($"'{job.DestinationDirectory}' has a folder name Windows programs cannot use (a device name such as 'nul', or a name ending with a dot or a space). Rename it first.");
+                job.Status = JobStatus.CompletedWithErrors;
+                job.SummaryText = "Destination unavailable";
+                RecalculateActiveCount();
+            });
+            return;
+        }
+
         if (!Directory.Exists(job.DestinationDirectory))
         {
             UpdateJob(job, () =>
@@ -344,10 +357,11 @@ public sealed class FileOperationQueue : ObservableObject, IDisposable
             // Only what cannot be renamed (other drive, name already taken) is measured and copied below.
             var outcomes = new OutcomeBatch(job);
             var progress = new LatestProgress(job);
+            var samePlace = new SamePlace(job.DestinationDirectory, _logger);
             IReadOnlyList<string> toTransfer = job.SourcePaths;
             int renamed = 0;
             if (job.IsMove)
-                toTransfer = MoveByRenaming(job, outcomes, progress, out renamed);
+                toTransfer = MoveByRenaming(job, samePlace, outcomes, progress, out renamed);
 
             var (totalFiles, totalBytes) = toTransfer.Count > 0 ? MeasureWorkload(toTransfer, job.CancellationToken) : (0, 0L);
             totalFiles += renamed;
@@ -408,6 +422,14 @@ public sealed class FileOperationQueue : ObservableObject, IDisposable
                 job.WaitIfPaused();
 
                 string sourcePath = PathValidator.NormalizePath(rawSource);
+                if (PathValidator.NeedsExtendedPath(sourcePath))
+                {
+                    // Copying "rep." would copy its neighbour "rep", and a move would then delete the real "rep.".
+                    job.Errors.Add(UnsupportedNameError(sourcePath));
+                    outcomes.Post(rawSource, JobItemOutcome.Failed);
+                    continue;
+                }
+
                 bool isDir = Directory.Exists(sourcePath);
                 bool isFile = !isDir && File.Exists(sourcePath);
 
@@ -419,8 +441,21 @@ public sealed class FileOperationQueue : ObservableObject, IDisposable
                 }
 
                 string itemName = Path.GetFileName(sourcePath);
+                if (PathValidator.NeedsExtendedPath(Path.Combine(job.DestinationDirectory, itemName)))
+                {
+                    // A source opened through \\?\ can have a name ("rep.", "nul") that the destination's plain path
+                    // rewrites: the copy would land on "rep" (or be skipped because "rep" is there), and a move would then
+                    // delete the only "rep.".
+                    job.Errors.Add(UnsupportedNameError(sourcePath));
+                    outcomes.Post(rawSource, JobItemOutcome.Failed);
+                    continue;
+                }
+
                 string? srcParent = Path.GetDirectoryName(sourcePath);
-                bool sameFolder = srcParent is not null && PathValidator.PathsEqual(srcParent, job.DestinationDirectory);
+                // Same folder by text, or the same folder under another spelling (mapped drive vs \\server, subst,
+                // junction). Treating the latter as a different folder copied the item onto itself and then deleted it.
+                bool sameFolder = samePlace.IsDestination(srcParent) == true;
+                bool isLink = isDir && FileLinks.IsLink(new DirectoryInfo(sourcePath));
 
                 if (sameFolder && job.IsMove)
                 {
@@ -439,14 +474,42 @@ public sealed class FileOperationQueue : ObservableObject, IDisposable
                 {
                     targetPath = Path.Combine(job.DestinationDirectory, itemName);
 
-                    if (isDir && PathValidator.IsSameOrSubPath(sourcePath, targetPath))
+                    // A link is recreated or moved as a link, never walked, so it can go anywhere.
+                    if (isDir && (PathValidator.IsSameOrSubPath(sourcePath, targetPath) ||
+                                  !isLink && samePlace.ContainsDestination(sourcePath) == true))
                     {
                         job.Errors.Add($"Cannot {(job.IsMove ? "move" : "copy")} '{itemName}' into itself or its subfolder.");
                         outcomes.Post(rawSource, JobItemOutcome.Failed);
                         continue;
                     }
 
-                    if (PathValidator.EntryExists(targetPath))
+                    bool targetTaken = PathValidator.EntryExists(targetPath);
+                    // (Not for a link source: two links to one place are still two items, and opening them follows them.)
+                    if (targetTaken && !isLink && FileIdentity.SameItem(sourcePath, targetPath) == true)
+                    {
+                        // The name is taken by this very item (a hard link, or a link in the destination that leads to
+                        // the source). There is nothing to replace: a move has nothing to do, and a copy gets its own
+                        // " - Copy" name, as within one folder.
+                        if (job.IsMove)
+                        {
+                            outcomes.Post(rawSource, JobItemOutcome.Skipped);
+                            continue;
+                        }
+
+                        targetPath = PathValidator.GenerateUniqueDestinationPath(job.DestinationDirectory, itemName, isDir, useCopyLabel: true);
+                        targetTaken = false;
+                    }
+                    else if (targetTaken && isDir && !isLink && Directory.Exists(targetPath)
+                             && FileLinks.IsLink(new DirectoryInfo(targetPath))
+                             && FileIdentity.TryGet(sourcePath) is { } sourceId && SamePlace.LeadsInto(targetPath, sourceId))
+                    {
+                        // The folder of that name is a link into the source: merging would copy the source into itself.
+                        job.Errors.Add($"Cannot {(job.IsMove ? "move" : "copy")} '{itemName}' into itself or its subfolder.");
+                        outcomes.Post(rawSource, JobItemOutcome.Failed);
+                        continue;
+                    }
+
+                    if (targetTaken)
                     {
                         ConflictResolution res;
                         if (stickyConflict.HasValue)
@@ -604,14 +667,20 @@ public sealed class FileOperationQueue : ObservableObject, IDisposable
         FileCopier.CopyFile(sourceFile, destFile, overwrite, job.CancellationToken, job.WaitIfPaused, onBytesCopied);
 
         if (isMove)
-            DeleteFileEvenIfReadOnly(sourceFile); // the copy is in place: a read-only source must not fail the move
+        {
+            // Never delete what was just written to: a source that is the destination under another spelling (one the
+            // checks before the copy could not see, e.g. a server without file ids) is now the only copy.
+            if (FileIdentity.SameItem(sourceFile, destFile) == true)
+                throw new IOException($"'{destFile}' is the same file as '{sourceFile}'. Nothing was deleted.");
+            FileDeleter.DeleteFile(sourceFile); // the copy is in place: a read-only source must not fail the move
+        }
     }
 
     /// <summary>
     /// The first step of a move: renames every item that stays on its drive and whose name is free in the
     /// destination. Returns the items left to copy (other drive, name taken, or not movable into the destination).
     /// </summary>
-    private List<string> MoveByRenaming(FileOperationJob job, OutcomeBatch outcomes, LatestProgress progress, out int renamed)
+    private List<string> MoveByRenaming(FileOperationJob job, SamePlace samePlace, OutcomeBatch outcomes, LatestProgress progress, out int renamed)
     {
         var rest = new List<string>();
         renamed = 0;
@@ -625,13 +694,18 @@ public sealed class FileOperationQueue : ObservableObject, IDisposable
             string targetPath = Path.Combine(job.DestinationDirectory, itemName);
             bool isDir = Directory.Exists(sourcePath);
 
-            // Everything else (missing source, same folder, into itself, name taken) keeps its handling below.
-            if (!SameRoot(sourcePath, targetPath) ||
+            // Everything else (missing source, same folder, into itself, name taken) keeps its handling below. Only a
+            // definite "same place" counts here: an unknown id (a FAT drive root has none) keeps the one-step rename,
+            // and a taken name or a rename into the item itself is caught by the target check or refused by Windows.
+            if (PathValidator.NeedsExtendedPath(sourcePath) ||
+                PathValidator.NeedsExtendedPath(targetPath) ||
+                !SameRoot(sourcePath, targetPath) ||
                 (!isDir && !File.Exists(sourcePath)) ||
                 string.IsNullOrEmpty(itemName) ||
-                PathValidator.PathsEqual(Path.GetDirectoryName(sourcePath), job.DestinationDirectory) ||
+                PathValidator.EntryExists(targetPath) ||
+                samePlace.IsDestination(Path.GetDirectoryName(sourcePath)) == true ||
                 (isDir && PathValidator.IsSameOrSubPath(sourcePath, targetPath)) ||
-                PathValidator.EntryExists(targetPath))
+                (isDir && !FileLinks.IsLink(new DirectoryInfo(sourcePath)) && samePlace.ContainsDestination(sourcePath) == true))
             {
                 rest.Add(rawSource);
                 continue;
@@ -708,9 +782,10 @@ public sealed class FileOperationQueue : ObservableObject, IDisposable
         job.CancellationToken.ThrowIfCancellationRequested();
         job.WaitIfPaused();
 
-        if ((source.Attributes & FileAttributes.ReparsePoint) != 0)
+        if (IsLinkOrStop(source))
         {
-            // A junction or folder link: recreate the link, never copy what it points to.
+            // A junction or folder link: recreate the link, never copy what it points to. Other reparse points
+            // (cloud placeholders) hold real content and are copied below like any folder.
             if (!PathValidator.EntryExists(destDir))
                 RecreateFolderLink(source, destDir);
             if (isMove)
@@ -720,7 +795,8 @@ public sealed class FileOperationQueue : ObservableObject, IDisposable
 
         // Moving into an existing folder on the same drive: move file by file (renames), no copying.
         bool renameItems = isMove && SameRoot(source.FullName, destDir);
-        TransferTree(source, destDir, renameItems, overwrite, job, onProgress);
+        FileIdentity? sourceId = FileIdentity.TryGet(source.FullName);
+        TransferTree(source, destDir, renameItems, overwrite, job, onProgress, sourceId);
 
         if (!isMove)
             return;
@@ -732,7 +808,11 @@ public sealed class FileOperationQueue : ObservableObject, IDisposable
         }
         else
         {
-            DeleteTreeEvenIfReadOnly(source); // everything was copied; only now remove the source
+            // Never delete what was just written to: if the destination turned out to be the source itself (another
+            // spelling the checks above did not catch), the "copy" is the only copy.
+            if (FileIdentity.SameItem(source.FullName, destDir) == true)
+                throw new IOException($"'{destDir}' is the same folder as '{source.FullName}'. Nothing was deleted.");
+            FileDeleter.DeleteTree(source.FullName); // everything was copied; only now remove the source
         }
 
         // Tabs that were showing the folder (or a folder in it) go to its new place, as after a rename.
@@ -746,7 +826,8 @@ public sealed class FileOperationQueue : ObservableObject, IDisposable
         bool renameItems,
         bool overwrite,
         FileOperationJob job,
-        Action<string, long, int> onProgress)
+        Action<string, long, int> onProgress,
+        FileIdentity? sourceRootId)
     {
         job.CancellationToken.ThrowIfCancellationRequested();
         job.WaitIfPaused();
@@ -757,12 +838,41 @@ public sealed class FileOperationQueue : ObservableObject, IDisposable
         bool createdHere = !Directory.Exists(destDir);
         Directory.CreateDirectory(destDir);
 
+        // The destination can fold two source names into one item: letter case (a case-sensitive source, a WSL share,
+        // copied into an ordinary folder) or a short 8.3 alias ("LONGFO~1" naming "longfoldername"). The second would be
+        // skipped, merged or would replace the first, and a move would then delete the source. A case-sensitive
+        // destination keeps both names apart, so only a fold the destination really makes stops the item.
+        var written = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase); // name -> its target here
+        void StopIfFolded(string sourcePath, string name, string target)
+        {
+            // Another spelling written here earlier: one item in the destination means the two would fold. A different
+            // item (a case-sensitive destination) is fine, but the short-name test below must still run.
+            if (written.TryGetValue(name, out string? first)
+                && PathValidator.EntryExists(target) && FileIdentity.SameItem(target, first) != false)
+            {
+                throw new IOException(CaseClashError(sourcePath, movedSome: renameItems));
+            }
+
+            if (name.Contains('~') && PathValidator.EntryExists(target) && OwnName(target) is { } real
+                && !string.Equals(real, name, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new IOException($"'{sourcePath}' was not copied: in the destination '{name}' is a short name of '{real}', so the two would become one item. {Stopped(renameItems)} Rename it first.");
+            }
+
+            written.TryAdd(name, target);
+        }
+
         foreach (FileInfo file in source.EnumerateFiles())
         {
             job.CancellationToken.ThrowIfCancellationRequested();
             string targetFile = Path.Combine(destDir, file.Name);
+            if (PathValidator.NeedsExtendedPath(file.FullName) || PathValidator.NeedsExtendedPath(targetFile))
+                throw new IOException(UnsupportedNameError(file.FullName, movedSome: renameItems));
+            StopIfFolded(file.FullName, file.Name, targetFile);
+            // Without Replace the destination folder is new (this job made it), so a file already there is a clash
+            // (another spelling of a name, a short 8.3 alias) or another program: skipping it would lose it on a move.
             if (!overwrite && File.Exists(targetFile))
-                continue;
+                throw new IOException($"'{file.FullName}' was not copied: '{targetFile}' appeared in the destination (another spelling of the same name, or another program). {Stopped(renameItems)}");
 
             TransferFileWithProgress(
                 file.FullName,
@@ -780,7 +890,14 @@ public sealed class FileOperationQueue : ObservableObject, IDisposable
             job.CancellationToken.ThrowIfCancellationRequested();
             job.WaitIfPaused();
             string targetSub = Path.Combine(destDir, sub.Name);
-            bool isLink = (sub.Attributes & FileAttributes.ReparsePoint) != 0;
+            if (PathValidator.NeedsExtendedPath(sub.FullName) || PathValidator.NeedsExtendedPath(targetSub))
+                throw new IOException(UnsupportedNameError(sub.FullName, movedSome: renameItems));
+            StopIfFolded(sub.FullName, sub.Name, targetSub);
+            // Without Replace the destination folder is new, so a folder already there is another spelling or another
+            // program: merging into it would put this folder's files in another folder.
+            if (!overwrite && PathValidator.EntryExists(targetSub))
+                throw new IOException($"'{sub.FullName}' was not copied: '{targetSub}' appeared in the destination (another spelling of the same name, or another program). {Stopped(renameItems)}");
+            bool isLink = IsLinkOrStop(sub, movedSome: renameItems);
 
             if (renameItems && !PathValidator.EntryExists(targetSub))
             {
@@ -802,7 +919,18 @@ public sealed class FileOperationQueue : ObservableObject, IDisposable
                 continue;
             }
 
-            TransferTree(sub, targetSub, renameItems, overwrite, job, onProgress);
+            // A destination subfolder that is a link back into the source would have the source copied onto itself,
+            // and a move would then delete it. Stop the item instead; the source is only deleted after a full copy.
+            if (sourceRootId is { } rootId && Directory.Exists(targetSub) && FileLinks.IsLink(new DirectoryInfo(targetSub))
+                && SamePlace.LeadsInto(targetSub, rootId))
+                throw new IOException($"'{targetSub}' is a link into the folder being {(renameItems ? "moved" : "copied")}. {Stopped(renameItems)}");
+            // The same for a real folder: merging a folder into its own parent under another spelling (a subst drive)
+            // reaches the source itself here when a subfolder has the parent's name.
+            if (sourceRootId is { } sourceRoot && Directory.Exists(targetSub) && FileIdentity.TryGet(targetSub) is { } targetId
+                && FileIdentity.Same(targetId, sourceRoot))
+                throw new IOException($"'{targetSub}' is the folder being {(renameItems ? "moved" : "copied")}, under another name. {Stopped(renameItems)}");
+
+            TransferTree(sub, targetSub, renameItems, overwrite, job, onProgress, sourceRootId);
         }
 
         if (createdHere)
@@ -837,7 +965,7 @@ public sealed class FileOperationQueue : ObservableObject, IDisposable
         bool empty = true;
         foreach (DirectoryInfo sub in dir.EnumerateDirectories())
         {
-            if ((sub.Attributes & FileAttributes.ReparsePoint) != 0 || !DeleteEmptiedTree(sub))
+            if (FileLinks.IsLink(sub) || !DeleteEmptiedTree(sub))
                 empty = false;
         }
 
@@ -850,48 +978,36 @@ public sealed class FileOperationQueue : ObservableObject, IDisposable
         return true;
     }
 
-    /// <summary>Deletes a copied source folder. Read-only files (e.g. in .git) would otherwise stop it halfway.</summary>
-    private static void DeleteTreeEvenIfReadOnly(DirectoryInfo dir)
-    {
-        foreach (FileInfo file in dir.EnumerateFiles())
-        {
-            if ((file.Attributes & FileAttributes.ReadOnly) != 0)
-                file.Attributes &= ~FileAttributes.ReadOnly;
-            file.Delete();
-        }
-
-        foreach (DirectoryInfo sub in dir.EnumerateDirectories())
-        {
-            if ((sub.Attributes & FileAttributes.ReparsePoint) != 0)
-                sub.Delete(recursive: false); // the link only, never what it points to
-            else
-                DeleteTreeEvenIfReadOnly(sub);
-        }
-
-        if ((dir.Attributes & FileAttributes.ReadOnly) != 0)
-            dir.Attributes &= ~FileAttributes.ReadOnly;
-        dir.Delete(recursive: false);
-    }
-
-    private static void DeleteFileEvenIfReadOnly(string path)
-    {
-        FileAttributes attrs = File.GetAttributes(path);
-        if ((attrs & FileAttributes.ReadOnly) != 0)
-            File.SetAttributes(path, attrs & ~FileAttributes.ReadOnly);
-        File.Delete(path);
-    }
-
+    /// <summary>
+    /// Files and bytes under a folder, for progress: every file (hidden ones and cloud placeholders included), never
+    /// through a link. A folder that cannot be opened ends the count early instead of failing the job.
+    /// </summary>
     private static (int Files, long Bytes) CountTree(DirectoryInfo dir, CancellationToken ct)
     {
         int count = 0;
         long bytes = 0;
-        var opts = new EnumerationOptions { IgnoreInaccessible = true, RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint };
-        foreach (FileInfo fi in dir.EnumerateFiles("*", opts))
+        var options = new EnumerationOptions { IgnoreInaccessible = true, RecurseSubdirectories = true, AttributesToSkip = 0 };
+
+        try
         {
-            ct.ThrowIfCancellationRequested();
-            count++;
-            try { bytes += fi.Length; } catch { }
+            // Created inside the try: opening the top folder itself can fail too, and a count is only for progress.
+            var lengths = new FileSystemEnumerable<long>(dir.FullName, (ref FileSystemEntry entry) => entry.Length, options)
+            {
+                ShouldIncludePredicate = (ref FileSystemEntry entry) => !entry.IsDirectory,
+                ShouldRecursePredicate = (ref FileSystemEntry entry) => !FileLinks.IsLink(ref entry)
+            };
+            foreach (long length in lengths)
+            {
+                ct.ThrowIfCancellationRequested();
+                count++;
+                bytes += length;
+            }
         }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // e.g. an online-only folder whose sync app is not running; the copy itself reports it
+        }
+
         return (count, bytes);
     }
 
@@ -900,6 +1016,33 @@ public sealed class FileOperationQueue : ObservableObject, IDisposable
         string? rootA = Path.GetPathRoot(a);
         return !string.IsNullOrEmpty(rootA) && string.Equals(rootA, Path.GetPathRoot(b), StringComparison.OrdinalIgnoreCase);
     }
+
+    /// <summary>
+    /// Whether a folder about to be copied or moved is a link. When that cannot be told, the item stops before anything
+    /// is deleted: treating it as a link would copy nothing, and the delete afterwards might see a real folder.
+    /// </summary>
+    private static bool IsLinkOrStop(DirectoryInfo folder, bool movedSome = false) =>
+        FileLinks.TryIsLink(folder)
+        ?? throw new IOException($"Cannot tell whether '{folder.FullName}' is a link or a folder (it may have been removed, or a sync app holds it). {Stopped(movedSome)}");
+
+    /// <summary>The item's own name as stored ("longfoldername" for "LONGFO~1"), a link's own rather than its target's.</summary>
+    private static string? OwnName(string path)
+    {
+        using var handle = NativeFile.OpenForMetadata(path, openLinkItself: true);
+        return !handle.IsInvalid && NativeFile.FinalPath(handle) is { } final ? Path.GetFileName(final) : null;
+    }
+
+    private static string CaseClashError(string path, bool movedSome) =>
+        $"'{path}' differs from another item in its folder only by letter case, and the destination cannot hold both. {Stopped(movedSome)} Rename one of them first.";
+
+    private static string UnsupportedNameError(string path, bool movedSome = false) =>
+        $"'{path}' has a name Windows programs cannot copy or move (a device name such as 'nul', or a name ending with a dot or a space). {Stopped(movedSome)} Rename it first; Orbit can rename and delete it.";
+
+    // A move into an existing folder on the same drive renames item by item, so an item stopped halfway has already
+    // given some of its contents to the destination: say so instead of implying the source is as it was.
+    private static string Stopped(bool movedSome) => movedSome
+        ? "Stopped here: what was moved before this point is already in the destination. Nothing was deleted."
+        : "Nothing was deleted.";
 
     // ERROR_NOT_SAME_DEVICE: the rename would cross volumes.
     private static bool IsNotSameDevice(Exception ex) => (ex.HResult & 0xFFFF) == 17;
@@ -911,7 +1054,6 @@ public sealed class FileOperationQueue : ObservableObject, IDisposable
     {
         int count = 0;
         long bytes = 0;
-        var opts = new EnumerationOptions { IgnoreInaccessible = true, RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint };
 
         foreach (string raw in paths)
         {
@@ -925,15 +1067,12 @@ public sealed class FileOperationQueue : ObservableObject, IDisposable
             else if (Directory.Exists(p))
             {
                 var di = new DirectoryInfo(p);
-                if ((di.Attributes & FileAttributes.ReparsePoint) != 0)
-                    continue;
+                if (FileLinks.IsLink(di))
+                    continue; // a link is recreated, not copied
 
-                foreach (FileInfo fi in di.EnumerateFiles("*", opts))
-                {
-                    ct.ThrowIfCancellationRequested();
-                    count++;
-                    try { bytes += fi.Length; } catch { }
-                }
+                var (files, size) = CountTree(di, ct);
+                count += files;
+                bytes += size;
             }
         }
 

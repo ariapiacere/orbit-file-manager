@@ -28,7 +28,8 @@ public static class FileSizeFormatter
                 : $"{value:0.##} {Units[unitIndex]}";
     }
 
-    public static string FormatAttributes(FileAttributes attributes)
+    /// <param name="isLink">True for a real link (<see cref="FileLinks"/>): only links get 'L', not every reparse point.</param>
+    public static string FormatAttributes(FileAttributes attributes, bool isLink)
     {
         Span<char> buffer = stackalloc char[4];
         int pos = 0;
@@ -36,7 +37,7 @@ public static class FileSizeFormatter
         if ((attributes & FileAttributes.ReadOnly) != 0) buffer[pos++] = 'R';
         if ((attributes & FileAttributes.Hidden) != 0) buffer[pos++] = 'H';
         if ((attributes & FileAttributes.System) != 0) buffer[pos++] = 'S';
-        if ((attributes & FileAttributes.ReparsePoint) != 0) buffer[pos++] = 'L';
+        if (isLink) buffer[pos++] = 'L';
 
         return pos == 0 ? "—" : new string(buffer[..pos]);
     }

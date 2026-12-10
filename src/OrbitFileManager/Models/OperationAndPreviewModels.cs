@@ -25,12 +25,18 @@ public sealed record FileConflictContext(
 public sealed class FileOperationResult
 {
     public int SucceededCount { get; init; }
+    /// <summary>For a delete: how many of <see cref="SucceededCount"/> went to the Recycle Bin.</summary>
+    public int RecycledCount { get; init; }
+    /// <summary>For a delete: how many of <see cref="SucceededCount"/> are gone for good (permanent deletes, removed links).</summary>
+    public int PermanentlyDeletedCount { get; init; }
     public int SkippedCount { get; init; }
     public bool IsCancelled { get; init; }
     public IReadOnlyList<string> CreatedOrUpdatedPaths { get; init; } = [];
     /// <summary>Paths (as passed in) that a delete actually removed or recycled.</summary>
     public IReadOnlyList<string> RemovedPaths { get; init; } = [];
     public IReadOnlyList<string> Errors { get; init; } = [];
+    /// <summary>For a delete: names of folders that were partly deleted for good when an error or Stop ended it.</summary>
+    public IReadOnlyList<string> PartlyDeletedNames { get; init; } = [];
 
     public bool HasErrors => Errors.Count > 0;
     public bool IsFullSuccess => !IsCancelled && Errors.Count == 0;

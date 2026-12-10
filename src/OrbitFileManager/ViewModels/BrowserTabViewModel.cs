@@ -41,7 +41,7 @@ public partial class BrowserTabViewModel : ObservableObject, IDisposable
     public const int MaxSavedHistoryEntries = 50;
 
     // Folder watching. Fields without a note are only touched on the UI thread.
-    private static readonly TimeSpan RefreshDebounce = TimeSpan.FromMilliseconds(350);
+    private TimeSpan _refreshDebounce = TimeSpan.FromMilliseconds(350); // tests lengthen it to see a reload scheduled
     private const long RefreshMaxDelayMs = 1500;
     private static readonly TimeSpan FileUpdateDelay = TimeSpan.FromSeconds(1);
     private static readonly TimeSpan NetworkCheckInterval = TimeSpan.FromSeconds(5);
@@ -52,6 +52,12 @@ public partial class BrowserTabViewModel : ObservableObject, IDisposable
     private CancellationTokenSource? _watchCts;
     private DateTime? _loadedFolderStamp;
     private bool _refreshAfterLoad;
+    // The folder on screen changed (or a setting did) while the tab was opening another one: reload it if no open
+    // succeeds. Kept across a newer open that replaces the first one.
+    private bool _reloadIfOpenFails;
+    // A failed open scheduled a reload of the folder on screen: the next load of that folder keeps the open's message
+    // and replaces the scheduled reload.
+    private bool _keepErrorThroughReload;
     private readonly object _watchSync = new();
     private CancellationTokenSource? _refreshDebounceCts;                                  // _watchSync
     private long _refreshBurstStartedAt;                                                   // _watchSync
@@ -359,10 +365,29 @@ public partial class BrowserTabViewModel : ObservableObject, IDisposable
         var cts = CancellationHelper.Replace(ref _loadCts);
 
         IsLoading = true;
-        ErrorMessage = null;
+        // The reload a failed open put off (the folder on screen changed while it ran) keeps that open's message, which
+        // would otherwise vanish ~0.35 s after it appeared; every other load clears the message, as before.
+        bool keepError = isSamePath && _keepErrorThroughReload;
+        _keepErrorThroughReload = false;
+        if (keepError)
+        {
+            // This load lists the folder after every change seen so far, so it is that reload even when something else
+            // started it first (a network folder's poll): drop the scheduled one, which would clear the message next.
+            lock (_watchSync)
+            {
+                CancellationHelper.SafeCancel(_refreshDebounceCts);
+                _refreshDebounceCts = null;
+            }
+        }
+        else
+        {
+            ErrorMessage = null;
+        }
         _loadingPath = normalized;
         // This load lists the folder after every change seen so far; only changes from here on need another pass.
         _refreshAfterLoad = false;
+        if (isSamePath)
+            _reloadIfOpenFails = false;
 
         try
         {
@@ -390,7 +415,15 @@ public partial class BrowserTabViewModel : ObservableObject, IDisposable
                 }
 
                 if (PathValidator.PathsEqual(CurrentPath, normalized))
+                {
                     IsUnavailable = true;
+                }
+                else
+                {
+                    if (_reloadIfOpenFails)
+                        _refreshAfterLoad = true; // the tab stays on a folder that changed while this one was being opened
+                    _keepErrorThroughReload = _refreshAfterLoad; // that reload (scheduled below) must not wipe this message
+                }
                 SettleHistoryStep(openedFolder: null); // Back/Forward stays where it was, so the step can be tried again
                 return false;
             }
@@ -403,6 +436,7 @@ public partial class BrowserTabViewModel : ObservableObject, IDisposable
             }
 
             CurrentPath = result.NormalizedPath;
+            _reloadIfOpenFails = false;
             AddressInputText = result.NormalizedPath;
             IsAddressEditing = false;
             IsUnavailable = false;
@@ -463,6 +497,15 @@ public partial class BrowserTabViewModel : ObservableObject, IDisposable
     {
         if (IsSearchTab || string.IsNullOrWhiteSpace(CurrentPath))
             return;
+        // The tab is on its way to another folder: reloading this one would cancel that and bring the tab back here
+        // (a copy into this folder finishing just as the user opens another one). Reload once that load ends instead:
+        // the folder it opened, with settings changed meanwhile, or this one again if it could not open.
+        if (IsLoading && _loadingPath is not null && !PathValidator.PathsEqual(_loadingPath, CurrentPath))
+        {
+            _refreshAfterLoad = true;
+            _reloadIfOpenFails = true;
+            return;
+        }
 
         IReadOnlyList<string>? toSelect =
             explicitSelectPaths is { Count: > 0 } ? explicitSelectPaths
@@ -1049,7 +1092,7 @@ public partial class BrowserTabViewModel : ObservableObject, IDisposable
     {
         try
         {
-            await Task.Delay(RefreshDebounce, cts.Token).ConfigureAwait(false);
+            await Task.Delay(_refreshDebounce, cts.Token).ConfigureAwait(false);
             lock (_watchSync)
             {
                 if (!ReferenceEquals(_refreshDebounceCts, cts))
@@ -1077,10 +1120,12 @@ public partial class BrowserTabViewModel : ObservableObject, IDisposable
 
         if (IsLoading)
         {
-            // The running load may have listed the folder before this change; never drop it.
-            // Changes in the folder being left behind do not matter for a load of another folder.
+            // The running load may have listed the folder before this change; never drop it. A change in the folder
+            // being left matters only if the other folder does not open and the tab stays here.
             if (_watcherPath is null || _loadingPath is null || PathValidator.PathsEqual(_watcherPath, _loadingPath))
                 _refreshAfterLoad = true;
+            else
+                _reloadIfOpenFails = true;
             return;
         }
 
@@ -1268,21 +1313,7 @@ public partial class BrowserTabViewModel : ObservableObject, IDisposable
         }
     }
 
-    private static bool IsNetworkPath(string path)
-    {
-        if (path.StartsWith(@"\\", StringComparison.Ordinal))
-            return true;
-
-        try
-        {
-            string? root = Path.GetPathRoot(path);
-            return !string.IsNullOrEmpty(root) && new DriveInfo(root).DriveType == DriveType.Network;
-        }
-        catch
-        {
-            return false;
-        }
-    }
+    private static bool IsNetworkPath(string path) => NetworkPaths.IsNetwork(path);
 
     private void DetachWatcher()
     {

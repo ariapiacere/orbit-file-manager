@@ -415,11 +415,12 @@ public sealed class BatchRenameService
         var currentSet = new HashSet<string>(batch.Select(b => PathValidator.NormalizePath(b.NewFullPath)), StringComparer.OrdinalIgnoreCase);
         foreach (var pair in batch)
         {
-            if (!PathValidator.EntryExists(pair.NewFullPath))
+            // Literal names: "rep." must not be answered by its neighbour "rep", nor a name of spaces by its parent.
+            if (!PathValidator.EntryExists(PathValidator.ForFileSystem(PathValidator.NormalizePath(pair.NewFullPath))))
                 return $"Cannot undo: '{Path.GetFileName(pair.NewFullPath)}' was moved or deleted externally.";
 
             string origNorm = PathValidator.NormalizePath(pair.PreviousFullPath);
-            if (!currentSet.Contains(origNorm) && PathValidator.EntryExists(origNorm))
+            if (!currentSet.Contains(origNorm) && PathValidator.EntryExists(PathValidator.ForFileSystem(origNorm)))
                 return $"Cannot undo: '{Path.GetFileName(pair.PreviousFullPath)}' now exists in the folder.";
         }
         return null;
@@ -483,6 +484,13 @@ public sealed class BatchRenameService
 
     private static void MoveEntry(string source, string destination, bool isDirectory)
     {
+        // Names Windows would rewrite ("nul", "rep.") are used as they are on disk, never their neighbour. Both sides
+        // take the same form: Directory.Move refuses "\\?\C:\" to "C:\" as two volumes.
+        if (PathValidator.NeedsExtendedPath(source) || PathValidator.NeedsExtendedPath(destination))
+        {
+            source = PathValidator.ToExtendedPath(source);
+            destination = PathValidator.ToExtendedPath(destination);
+        }
         if (isDirectory)
             Directory.Move(source, destination);
         else

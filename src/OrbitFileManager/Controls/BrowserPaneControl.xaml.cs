@@ -592,6 +592,31 @@ public partial class BrowserPaneControl : UserControl
         }
     }
 
+    /// <summary>
+    /// The cursor over a tab says what a drop there does: the tab's own folder decides copy or move (the pane's
+    /// DragOver would judge by the active tab's folder instead), and a tab that cannot take files shows "no drop".
+    /// </summary>
+    private void TabPill_DragOver(object sender, DragEventArgs e)
+    {
+        e.Handled = true;
+        if (e.Data.GetDataPresent(TabDragFormat))
+        {
+            e.Effects = DragDropEffects.Move;
+            return;
+        }
+
+        if (e.Data.GetDataPresent(DataFormats.FileDrop) &&
+            e.Data.GetData(DataFormats.FileDrop) is string[] { Length: > 0 } files &&
+            sender is FrameworkElement { DataContext: BrowserTabViewModel { IsSearchTab: false, IsUnavailable: false } destTab } &&
+            !string.IsNullOrEmpty(destTab.CurrentPath))
+        {
+            e.Effects = DetermineDropIsMove(e.KeyStates, files[0], destTab.CurrentPath) ? DragDropEffects.Move : DragDropEffects.Copy;
+            return;
+        }
+
+        e.Effects = DragDropEffects.None;
+    }
+
     private void TabPill_Drop(object sender, DragEventArgs e)
     {
         if (e.Data.GetDataPresent(TabDragFormat) &&
@@ -603,9 +628,13 @@ public partial class BrowserPaneControl : UserControl
             return;
         }
 
-        // Also support dropping files directly onto a Tab to copy/move into that tab's folder!
-        if (e.Data.GetDataPresent(DataFormats.FileDrop) &&
-            e.Data.GetData(DataFormats.FileDrop) is string[] droppedFiles &&
+        // Files dropped directly onto a tab copy or move into that tab's folder.
+        if (!e.Data.GetDataPresent(DataFormats.FileDrop))
+            return;
+
+        // A drop on a tab that cannot take files (a search tab, an offline one) does nothing. It is handled here so it
+        // does not bubble up to the pane and land in the active tab's folder instead.
+        if (e.Data.GetData(DataFormats.FileDrop) is string[] { Length: > 0 } droppedFiles &&
             sender is FrameworkElement { DataContext: BrowserTabViewModel destTab } &&
             destTab is { IsSearchTab: false, IsUnavailable: false } &&
             !string.IsNullOrEmpty(destTab.CurrentPath) && // no disk check while dropping; the queue checks it off the UI thread
@@ -613,9 +642,49 @@ public partial class BrowserPaneControl : UserControl
         {
             bool isMove = DetermineDropIsMove(e.KeyStates, droppedFiles[0], destTab.CurrentPath);
             MainVm.QueueTransfer(droppedFiles, destTab.CurrentPath, isMove);
-            e.Handled = true;
+            AnswerDropSource(e, queued: true, isMove);
+            return;
+        }
+
+        AnswerDropSource(e, queued: false, isMove: false);
+    }
+
+    /// <summary>
+    /// Tells the drag source what this drop did, and marks the event handled.
+    /// </summary>
+    /// <remarks>
+    /// A source treats a Move answer as "the target copied the files, now delete your originals" (an unoptimized move).
+    /// Orbit moves files itself, later, through its queue, so a move must answer None. Otherwise a source that follows
+    /// that rule deletes the originals while the queue still needs them. WPF's default answer is every effect the source
+    /// allowed, Move included, even for a copy. So every path through the drop handlers sets the answer explicitly:
+    /// a copy answers Copy, a move answers None, and a refused drop answers None.
+    /// </remarks>
+    private static void AnswerDropSource(DragEventArgs e, bool queued, bool isMove)
+    {
+        e.Handled = true;
+        if (!queued)
+        {
+            e.Effects = DragDropEffects.None;
+            return;
+        }
+
+        e.Effects = isMove ? DragDropEffects.None : DragDropEffects.Copy;
+        if (!isMove)
+            return;
+
+        try
+        {
+            // An optimized move: the target did the move, so the source has nothing to delete. This only reaches a
+            // source in this process: WPF refuses SetData on data from another program (a frozen OLE data object).
+            e.Data.SetData(PerformedDropEffectFormat, new MemoryStream(BitConverter.GetBytes((int)DragDropEffects.None)));
+        }
+        catch (Exception)
+        {
+            // Data from another program. The None answer is what stops its delete.
         }
     }
+
+    private const string PerformedDropEffectFormat = "Performed DropEffect";
 
     private void CloseTabButton_Click(object sender, RoutedEventArgs e)
     {
@@ -722,7 +791,8 @@ public partial class BrowserPaneControl : UserControl
         if (e.Key == Key.Enter)
         {
             PaneVm.Activate();
-            _ = MainVm?.NavigateToPathAsync(tab.AddressInputText);
+            // Typed text gets %VARIABLES% expanded; the unchanged current folder is taken literally.
+            _ = MainVm?.NavigateToPathAsync(PathValidator.ResolveTypedPath(tab.AddressInputText, tab.CurrentPath));
             e.Handled = true;
         }
         else if (e.Key == Key.Escape)
@@ -1092,6 +1162,7 @@ public partial class BrowserPaneControl : UserControl
             string.IsNullOrWhiteSpace(tab.CurrentPath) ||
             MainVm is null)
         {
+            AnswerDropSource(e, queued: false, isMove: false);
             return;
         }
 
@@ -1100,10 +1171,13 @@ public partial class BrowserPaneControl : UserControl
         // Ignore dropping onto the exact same folder when moving
         bool isMove = DetermineDropIsMove(e.KeyStates, files[0], destDir);
         if (isMove && files.All(f => PathValidator.PathsEqual(Path.GetDirectoryName(f), destDir)))
+        {
+            AnswerDropSource(e, queued: false, isMove: false);
             return;
+        }
 
         MainVm.QueueTransfer(files, destDir, isMove);
-        e.Handled = true;
+        AnswerDropSource(e, queued: true, isMove);
     }
 
     private static string ResolveDropDestinationDirectory(DependencyObject? hitTarget, string fallbackPaneDir)

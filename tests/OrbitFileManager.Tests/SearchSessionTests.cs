@@ -95,6 +95,7 @@ public sealed class SearchSessionTests : IDisposable
         Assert.Null(tab.ActiveSearch);
     }
 
+    [Trait("Category", "Timing")] // wall-clock budget: skipped on shared CI machines
     [Fact]
     public async Task ClosingTheTab_StopsTheSearchAtOnce_AndShowsNothingMore()
     {

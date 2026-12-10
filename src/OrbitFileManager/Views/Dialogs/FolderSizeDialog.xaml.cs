@@ -29,15 +29,18 @@ public partial class FolderSizeDialog : Window
 
     private async void Analyze_Click(object sender, RoutedEventArgs e)
     {
-        await AnalyzeTargetAsync(FolderPathBox.Text);
+        await AnalyzeTargetAsync(TypedFolder());
     }
+
+    /// <summary>The folder in the box: typed text gets %VARIABLES% expanded, the folder shown now is taken literally.</summary>
+    private string TypedFolder() => PathValidator.ResolveTypedPath(FolderPathBox.Text, _currentAnalyzedPath);
 
     private async void FolderPathBox_KeyDown(object sender, KeyEventArgs e)
     {
         if (e.Key == Key.Enter)
         {
             e.Handled = true; // before the await, or Enter keeps routing while the scan runs
-            await AnalyzeTargetAsync(FolderPathBox.Text);
+            await AnalyzeTargetAsync(TypedFolder());
         }
     }
 
@@ -61,7 +64,8 @@ public partial class FolderSizeDialog : Window
     private async Task AnalyzeTargetAsync(string rawPath)
     {
         string path = PathValidator.NormalizePath(rawPath);
-        if (string.IsNullOrWhiteSpace(path) || !Directory.Exists(path))
+        // ForFileSystem: a typed "Foo." must not pass as its neighbour "Foo".
+        if (string.IsNullOrWhiteSpace(path) || !Directory.Exists(PathValidator.ForFileSystem(path)))
         {
             StatusText.Text = "Directory does not exist.";
             return;
@@ -88,7 +92,7 @@ public partial class FolderSizeDialog : Window
             BreakdownListView.ItemsSource = report.Items;
             TotalsBadgeText.Text = $"{report.FormattedTotalSize} • {report.TotalFiles:N0} files • {report.TotalSubfolders:N0} folders";
             StatusText.Text = report.SkippedInaccessibleCount > 0
-                ? $"Analysis complete ({report.SkippedInaccessibleCount:N0} restricted folder(s) skipped)."
+                ? $"Analysis complete ({report.SkippedInaccessibleCount:N0} folder(s) could not be measured)."
                 : $"Analyzed {report.Items.Count:N0} top-level entries.";
         }
         // A run superseded by a newer analysis leaves the status and buttons to that run.

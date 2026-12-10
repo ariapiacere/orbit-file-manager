@@ -1,5 +1,6 @@
 using OrbitFileManager.Services.Updates;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 
 namespace OrbitFileManager.Services.Settings;
@@ -7,21 +8,21 @@ namespace OrbitFileManager.Services.Settings;
 public readonly record struct TempUsage(long Bytes, int Files);
 
 /// <summary>
-/// Temporary files Orbit leaves behind, for Settings → Clear Temp Files:
+/// Temporary files Orbit leaves behind, for Settings → Clear Temp Files. Only files Orbit itself writes, by their names:
 /// <list type="bullet">
 /// <item>downloaded updates (%TEMP%\OrbitFileManager-update),</item>
-/// <item>everything in the Cache folder,</item>
-/// <item>logs from earlier days (today's log is kept),</item>
-/// <item>half-written saves (*.tmp in Data, older than a minute),</item>
+/// <item>Orbit's logs from earlier days (Logs\orbit-yyyyMMdd.jsonl; today's log is kept),</item>
+/// <item>half-written saves in Data (*.json.tmp and .write_probe_*.tmp, older than a minute),</item>
 /// <item>the native libraries older Orbit builds unpacked to %TEMP%\.net (the running build's folder is kept).</item>
 /// </list>
-/// Favorites, settings, tabs and every other file in Data are never touched. Files in use are skipped.
+/// Favorites, settings, tabs and every other file in Data are never touched, and neither is the Cache folder: Orbit does
+/// not write there, so anything in it belongs to someone else (in portable mode it can be another program's folder).
+/// Files in use are skipped.
 /// </summary>
 public sealed class TempFilesService
 {
     private static readonly TimeSpan UnfinishedSaveAge = TimeSpan.FromMinutes(1);
 
-    private readonly string _cacheDirectory;
     private readonly string _logsDirectory;
     private readonly string _dataDirectory;
     private readonly string _updateRoot;
@@ -29,7 +30,7 @@ public sealed class TempFilesService
     private readonly Func<DateTime> _now;
 
     public TempFilesService(AppPathsService paths)
-        : this(paths.CacheDirectory, paths.LogsDirectory, paths.DataDirectory, UpdateService.UpdateRoot, FindExtractionDirectory, () => DateTime.Now)
+        : this(paths.LogsDirectory, paths.DataDirectory, UpdateService.UpdateRoot, FindExtractionDirectory, () => DateTime.Now)
     {
     }
 
@@ -38,14 +39,12 @@ public sealed class TempFilesService
     /// did not unpack any; its sibling folders are older builds.
     /// </param>
     public TempFilesService(
-        string cacheDirectory,
         string logsDirectory,
         string dataDirectory,
         string updateRoot,
         Func<string?> currentExtractionDirectory,
         Func<DateTime> now)
     {
-        _cacheDirectory = cacheDirectory;
         _logsDirectory = logsDirectory;
         _dataDirectory = dataDirectory;
         _updateRoot = updateRoot;
@@ -95,7 +94,6 @@ public sealed class TempFilesService
             }
         }
 
-        RemoveEmptyFolders(_cacheDirectory, keepRoot: true);
         RemoveEmptyFolders(_updateRoot, keepRoot: false);
         foreach (string folder in OldExtractionFolders())
             RemoveEmptyFolders(folder, keepRoot: false);
@@ -105,21 +103,20 @@ public sealed class TempFilesService
 
     private IEnumerable<FileInfo> EnumerateFiles()
     {
-        foreach (FileInfo file in AllFiles(_cacheDirectory))
-            yield return file;
-
         foreach (FileInfo file in AllFiles(_updateRoot))
             yield return file;
 
-        string todaysLog = $"orbit-{_now():yyyyMMdd}.jsonl";
+        // Only names the logger writes (orbit-yyyyMMdd.jsonl), dated before today.
+        DateTime today = _now().Date;
         foreach (FileInfo file in TopFiles(_logsDirectory, "orbit-*.jsonl"))
         {
-            if (!file.Name.Equals(todaysLog, StringComparison.OrdinalIgnoreCase))
+            if (IsLogFromBefore(file.Name, today))
                 yield return file;
         }
 
+        // Only Orbit's own unfinished saves (settings.json.tmp, sessions.json.tmp, ...) and write probes.
         DateTime unfinishedBefore = _now() - UnfinishedSaveAge;
-        foreach (FileInfo file in TopFiles(_dataDirectory, "*.tmp"))
+        foreach (FileInfo file in TopFiles(_dataDirectory, "*.json.tmp").Concat(TopFiles(_dataDirectory, ".write_probe_*.tmp")))
         {
             if (file.LastWriteTime < unfinishedBefore)
                 yield return file;
@@ -130,6 +127,22 @@ public sealed class TempFilesService
             foreach (FileInfo file in AllFiles(folder))
                 yield return file;
         }
+    }
+
+    private static bool IsLogFromBefore(string fileName, DateTime today)
+    {
+        const string prefix = "orbit-", suffix = ".jsonl";
+        if (fileName.Length != prefix.Length + 8 + suffix.Length)
+            return false;
+        string datePart = fileName.Substring(prefix.Length, 8);
+        if (!DateTime.TryParseExact(datePart, "yyyyMMdd", CultureInfo.InvariantCulture, DateTimeStyles.None, out DateTime day))
+            return false;
+        // Up to 1.3.4 the logger dated its files in the current culture's calendar: with Thai settings that is the
+        // Buddhist year (2569 for 2026), which reads as a date centuries ahead. Read such a name the way it was written.
+        if (day > today.AddYears(1)
+            && DateTime.TryParseExact(datePart, "yyyyMMdd", CultureInfo.CurrentCulture, DateTimeStyles.None, out DateTime local))
+            day = local;
+        return day < today;
     }
 
     private IEnumerable<string> OldExtractionFolders()
