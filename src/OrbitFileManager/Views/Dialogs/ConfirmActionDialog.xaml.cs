@@ -1,4 +1,5 @@
 using OrbitFileManager.Services;
+using OrbitFileManager.Utilities;
 using System.Windows;
 
 namespace OrbitFileManager.Views.Dialogs;
@@ -15,6 +16,7 @@ public partial class ConfirmActionDialog : Window
         string? cancelLabel = null)
     {
         InitializeComponent();
+        PreviewKeyDown += KeyRouting.IgnoreHeldEnter; // Enter held on the Delete button does not confirm here
         Title = title;
         HeaderTitleText.Text = title;
         MessageBodyText.Text = message;

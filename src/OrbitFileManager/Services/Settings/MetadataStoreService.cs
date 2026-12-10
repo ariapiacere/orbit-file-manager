@@ -27,6 +27,7 @@ public sealed class MetadataStoreService
     private readonly StructuredLogger _logger;
     private readonly object _gate = new();
     private readonly Dictionary<string, ItemUserMetadata> _entries = new(StringComparer.OrdinalIgnoreCase);
+    private bool _unsaved; // _gate
 
     public string MetadataFilePath => Path.Combine(_paths.DataDirectory, "item_metadata.json");
 
@@ -51,6 +52,7 @@ public sealed class MetadataStoreService
                 lock (_gate)
                 {
                     _entries.Clear();
+                    _unsaved = false; // what is held now is what the file holds
                     if (data is not null)
                     {
                         foreach (var kvp in data)
@@ -65,13 +67,25 @@ public sealed class MetadataStoreService
         }
     }
 
-    public void Save()
+    /// <returns>False when the file could not be written (logged).</returns>
+    public bool Save()
     {
         lock (_gate)
-            SaveLocked();
+            return SaveLocked();
     }
 
-    private void SaveLocked()
+    /// <summary>The last write of the file failed: it lacks changes held here (they go with the next write that works).</summary>
+    public bool HasUnsavedChanges
+    {
+        get
+        {
+            lock (_gate)
+                return _unsaved;
+        }
+    }
+
+    /// <returns>False when the file could not be written (logged); the change is still kept in memory.</returns>
+    private bool SaveLocked()
     {
         try
         {
@@ -81,10 +95,14 @@ public sealed class MetadataStoreService
             File.WriteAllText(temp, json);
             File.Move(temp, MetadataFilePath, overwrite: true);
             SaveCount++;
+            _unsaved = false;
+            return true;
         }
         catch (Exception ex)
         {
             _logger.Error("Metadata", "Unable to save item_metadata.json.", ex);
+            _unsaved = true;
+            return false;
         }
     }
 
@@ -132,25 +150,28 @@ public sealed class MetadataStoreService
         return changed;
     }
 
-    public void SetNote(string fullPath, string? note)
+    /// <returns>False when item_metadata.json could not be written (the note is kept in memory and saved with the next change).</returns>
+    public bool SetNote(string fullPath, string? note)
     {
         string key = PathValidator.NormalizePath(fullPath);
         if (string.IsNullOrEmpty(key))
-            return;
+            return true;
 
         lock (_gate)
         {
             if (!_entries.TryGetValue(key, out var meta))
             {
+                // No note to remove here, but a removal whose write failed is only in memory: the file still holds
+                // the old note, so write it now.
                 if (string.IsNullOrWhiteSpace(note))
-                    return;
+                    return !_unsaved || SaveLocked();
                 meta = new ItemUserMetadata();
                 _entries[key] = meta;
             }
 
             meta.Note = string.IsNullOrWhiteSpace(note) ? null : note.Trim();
             CleanupIfEmpty(key, meta);
-            SaveLocked();
+            return SaveLocked();
         }
     }
 

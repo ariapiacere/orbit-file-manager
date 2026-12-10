@@ -102,13 +102,13 @@ public sealed class WpfUserDialogService : IUserDialogService
         return saved;
     }
 
-    public int? ShowBatchRenameDialog(BatchRenameService renameService, IReadOnlyList<RenameSource> sources)
+    public IReadOnlyList<RenamePair>? ShowBatchRenameDialog(BatchRenameService renameService, IReadOnlyList<RenameSource> sources)
     {
         var dialog = new BatchRenameDialog(renameService, sources, _themeService.CurrentTheme == AppThemeMode.Dark)
         {
             Owner = GetActiveOwnerWindow()
         };
-        return dialog.ShowDialog() == true ? dialog.RenamedCount : null;
+        return dialog.ShowDialog() == true ? dialog.Renamed : null;
     }
 
     public SearchRequest? ShowAdvancedSearchDialog(FileSearchService searchService, IReadOnlyList<string> defaultLocations, bool defaultHidden)
@@ -129,7 +129,7 @@ public sealed class WpfUserDialogService : IUserDialogService
         dialog.ShowDialog();
     }
 
-    public bool ShowDuplicateFinderDialog(
+    public IReadOnlyList<string> ShowDuplicateFinderDialog(
         DuplicateFinderService duplicateService,
         FileOperationService fileOperationService,
         string initialFolder,
@@ -140,7 +140,7 @@ public sealed class WpfUserDialogService : IUserDialogService
             Owner = GetActiveOwnerWindow()
         };
         dialog.ShowDialog();
-        return dialog.FilesModified;
+        return dialog.RemovedPaths;
     }
 
     public string? ShowFolderSizeDialog(FolderSizeAnalyzerService analyzerService, string initialFolder)

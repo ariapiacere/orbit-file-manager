@@ -16,6 +16,8 @@
         Foreground="{DynamicResource TextPrimaryBrush}"
         FontFamily="Segoe UI"
         PreviewKeyDown="Window_PreviewKeyDown"
+        PreviewMouseDown="Window_PreviewMouseDown"
+        PreviewGotKeyboardFocus="Window_PreviewGotKeyboardFocus"
         Closing="Window_Closing">
 
     <Window.Resources>
@@ -933,8 +935,15 @@
                                        FontWeight="Bold"
                                        Foreground="{DynamicResource TextMutedBrush}"
                                        Margin="0,0,0,6" />
+                            <!-- The item the note box writes to (it can differ from the preview above while that loads) -->
+                            <TextBlock Text="{Binding NoteBox.OwnerLabel}"
+                                       FontSize="11"
+                                       Foreground="{DynamicResource TextSecondaryBrush}"
+                                       TextTrimming="CharacterEllipsis"
+                                       Margin="0,0,0,4" />
                             <TextBox Style="{StaticResource ModernTextBoxStyle}"
-                                     Text="{Binding SelectedItemNote, UpdateSourceTrigger=PropertyChanged}"
+                                     Text="{Binding NoteBox.Text, UpdateSourceTrigger=PropertyChanged}"
+                                     LostKeyboardFocus="NoteTextBox_LostKeyboardFocus"
                                      AcceptsReturn="True"
                                      TextWrapping="Wrap"
                                      MinHeight="56"

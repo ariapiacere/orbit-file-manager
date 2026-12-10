@@ -33,6 +33,7 @@ public partial class SettingsDialog : Window
         Action<AppThemeMode, AppAccent>? previewTheme = null)
     {
         InitializeComponent();
+        PreviewKeyDown += KeyRouting.IgnoreHeldEnter; // a held Enter does not press the default button
         _settings = settings;
         _shortcutService = shortcutService;
         _storagePath = paths.StorageRoot;

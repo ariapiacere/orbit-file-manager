@@ -80,4 +80,16 @@ public sealed class FilePreviewData
     public string? TextPreview { get; init; }
     public bool IsTextTruncated { get; init; }
     public string? StatusMessage { get; init; }
+
+    /// <summary>
+    /// A stand-in for the real preview: the file or folder could not be read (locked, being written, offline), or an
+    /// image, PDF or video gave no picture. It is not an Error, so it says nothing about the file itself.
+    /// </summary>
+    public bool IsFallback { get; init; }
+
+    /// <summary>
+    /// The next reload previews the same unchanged file again instead of keeping this preview: a file that failed now
+    /// (a lock since released, a thumbnail that failed once) may preview fine then.
+    /// </summary>
+    public bool RetryOnReload => Kind == PreviewKind.Error || IsFallback;
 }

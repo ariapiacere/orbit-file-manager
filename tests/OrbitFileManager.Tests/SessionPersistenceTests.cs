@@ -440,11 +440,14 @@ public sealed class SessionPersistenceTests : IDisposable
         Assert.Equal(Path.Combine(gone, "sh010.exr"), again.Tabs[1].SelectedPath);
         Assert.Equal(new[] { alpha }, again.Tabs[1].BackHistory);
 
-        // The folder comes back: Retry (F5) opens it.
+        // The folder comes back: Retry (F5) opens it, with the saved item selected (read before the tab stops being
+        // unavailable, which drops the saved selection).
         Directory.CreateDirectory(gone);
+        File.WriteAllText(Path.Combine(gone, "sh010.exr"), "x");
         await missing.RefreshAsync();
         Assert.False(missing.IsUnavailable);
         Assert.Null(missing.ErrorMessage);
+        Assert.Equal("sh010.exr", missing.SelectedItem?.Name);
     }
 
     [Fact]

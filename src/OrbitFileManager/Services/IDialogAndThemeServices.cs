@@ -32,13 +32,15 @@ public interface IUserDialogService
 
     bool ShowSettingsDialog(AppSettings currentSettings, ShortcutService? shortcutService, AppPathsService paths);
 
-    int? ShowBatchRenameDialog(BatchRenameService renameService, IReadOnlyList<RenameSource> sources);
+    /// <summary>Shows the batch rename dialog. Returns what was renamed (old path to new path), or null when it was closed without renaming.</summary>
+    IReadOnlyList<RenamePair>? ShowBatchRenameDialog(BatchRenameService renameService, IReadOnlyList<RenameSource> sources);
 
     SearchRequest? ShowAdvancedSearchDialog(FileSearchService searchService, IReadOnlyList<string> defaultLocations, bool defaultHidden);
 
     void ShowChecksumDialog(ChecksumService checksumService, IReadOnlyList<string> filePaths);
 
-    bool ShowDuplicateFinderDialog(
+    /// <summary>Shows the Duplicate Finder. Returns the files it deleted or moved to the Recycle Bin (empty when none).</summary>
+    IReadOnlyList<string> ShowDuplicateFinderDialog(
         DuplicateFinderService duplicateService,
         FileOperationService fileOperationService,
         string initialFolder,

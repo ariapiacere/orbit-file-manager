@@ -13,7 +13,8 @@
         Background="{DynamicResource WindowBackgroundBrush}"
         Foreground="{DynamicResource TextPrimaryBrush}"
         FontFamily="Segoe UI"
-        Closing="Window_Closing">
+        Closing="Window_Closing"
+        Closed="Window_Closed">
 
     <Border Padding="20" Background="{DynamicResource ElevatedSurfaceBrush}" BorderBrush="{DynamicResource BorderSubtleBrush}" BorderThickness="1">
         <Grid>
@@ -41,8 +42,9 @@
                 </StackPanel>
             </DockPanel>
 
-            <!-- Scan Controls -->
-            <Border Grid.Row="1"
+            <!-- Scan Controls (off while checked files are deleted) -->
+            <Border x:Name="ScanControlsPanel"
+                    Grid.Row="1"
                     Background="{DynamicResource InputBackgroundBrush}"
                     BorderBrush="{DynamicResource BorderSubtleBrush}"
                     BorderThickness="1"
@@ -136,6 +138,7 @@
                                 <GridViewColumn.CellTemplate>
                                     <DataTemplate>
                                         <CheckBox IsChecked="{Binding IsMarkedForRemoval, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                  IsEnabled="{Binding MarksEditable, RelativeSource={RelativeSource AncestorType=Window}}"
                                                   HorizontalAlignment="Center"
                                                   Checked="EntryCheck_Changed"
                                                   Unchecked="EntryCheck_Changed" />
@@ -167,7 +170,8 @@
                             IsEnabled="False"
                             Margin="0,0,8,0"
                             Click="RecycleSelected_Click" />
-                    <Button Content="Close"
+                    <Button x:Name="CloseButton"
+                            Content="Close"
                             IsCancel="True"
                             Style="{StaticResource SecondaryButtonStyle}"
                             MinWidth="88" />

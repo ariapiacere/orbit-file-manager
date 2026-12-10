@@ -30,7 +30,21 @@ public partial class BrowserTabViewModel : ObservableObject, IDisposable
     private List<FileEntryItem> _allItems = [];
     private CancellationTokenSource? _loadCts;
     private string? _loadingPath;
+    // What the load in progress was asked for besides its folder: a move of that folder sends it on to the new place.
+    private bool _loadingRecordsHistory;
+    private IReadOnlyList<string>? _loadingSelectPaths; // what it selects when it lands (a move renames them)
+    private AddressEditRule _loadingAddressEdit;
     private bool _disposed;
+
+    // Address edits started so far (see OnIsAddressEditingChanged): a load ends only an edit that was already open
+    // when it started.
+    private int _addressEditCount;
+
+    /// <summary>
+    /// What a load may do to an address edit when it lands: <c>Keep</c> it whatever (a folder following its move), or
+    /// end it only if it is the edit that was open when the open began (<c>EditAtStart</c>; null: none was).
+    /// </summary>
+    private readonly record struct AddressEditRule(bool Keep, int? EditAtStart);
 
     // Session restore: the saved folder and selection, used until the first load of a restored tab finishes, so a
     // session saved meanwhile (autosave) still holds them even if that folder is slow or offline.
@@ -58,6 +72,9 @@ public partial class BrowserTabViewModel : ObservableObject, IDisposable
     // A failed open scheduled a reload of the folder on screen: the next load of that folder keeps the open's message
     // and replaces the scheduled reload.
     private bool _keepErrorThroughReload;
+    // The list holds search results (InitializeAsSearchTab) until a folder listing lands, also after IsSearchTab was
+    // reset by an open still running or one that failed.
+    private bool _showsSearchResults;
     private readonly object _watchSync = new();
     private CancellationTokenSource? _refreshDebounceCts;                                  // _watchSync
     private long _refreshBurstStartedAt;                                                   // _watchSync
@@ -81,6 +98,12 @@ public partial class BrowserTabViewModel : ObservableObject, IDisposable
 
     [ObservableProperty]
     private bool _isSearchTab;
+
+    /// <summary>
+    /// The list holds search results, not the folder at <see cref="CurrentPath"/>: a search tab, and one whose open from
+    /// its results is still running or failed (<see cref="IsSearchTab"/> is reset by then). Ends when a folder is listed.
+    /// </summary>
+    public bool ShowsSearchResults => _showsSearchResults;
 
     /// <summary>True while a search is filling this tab (the tab shows a spinner; Stop search ends it).</summary>
     [ObservableProperty]
@@ -148,6 +171,10 @@ public partial class BrowserTabViewModel : ObservableObject, IDisposable
     [ObservableProperty]
     private bool _canGoUp;
 
+    /// <remarks>
+    /// Code that removes rows must set <see cref="SelectedItems"/> itself (as ApplyFilterAndSort and RemoveEntries do):
+    /// the list does not report rows leaving it as a deselection.
+    /// </remarks>
     public BulkObservableCollection<FileEntryItem> DisplayedItems { get; } = [];
     public ObservableCollection<BreadcrumbSegment> Breadcrumbs { get; } = [];
 
@@ -159,8 +186,24 @@ public partial class BrowserTabViewModel : ObservableObject, IDisposable
     /// </summary>
     public event Action<bool>? FolderNavigated;
 
+    /// <summary>
+    /// Goes up each time <see cref="FolderNavigated"/> is raised: the list was replaced by another folder or by search
+    /// results. A search tab opening its scope folder replaces the list but keeps <see cref="CurrentPath"/>, so what is
+    /// remembered about a listing (the pane's scroll position for a hidden tab) must compare this as well as the path.
+    /// </summary>
+    public int ListReplacedCount { get; private set; }
+
+    private void RaiseFolderNavigated(bool hasExplicitSelection)
+    {
+        ListReplacedCount++;
+        FolderNavigated?.Invoke(hasExplicitSelection);
+    }
+
     public string DisplayTitle => string.IsNullOrWhiteSpace(CustomLabel) ? Title : CustomLabel;
     public bool CanCloseTab => !IsPinned && !IsLocked;
+
+    /// <summary>The tab was closed (disposed). A list of tabs copied before an await can still hold it.</summary>
+    public bool IsClosed => _disposed;
 
     public string ItemCountSummary => string.IsNullOrWhiteSpace(QuickFilterText)
         ? $"{TotalItemCount:N0} item{(TotalItemCount == 1 ? "" : "s")}"
@@ -197,6 +240,28 @@ public partial class BrowserTabViewModel : ObservableObject, IDisposable
     partial void OnCustomLabelChanged(string? value) => OnPropertyChanged(nameof(DisplayTitle));
     partial void OnIsPinnedChanged(bool value) => OnPropertyChanged(nameof(CanCloseTab));
     partial void OnIsLockedChanged(bool value) => OnPropertyChanged(nameof(CanCloseTab));
+
+    partial void OnIsAddressEditingChanged(bool value)
+    {
+        if (value)
+            _addressEditCount++;
+    }
+
+    /// <summary>
+    /// The address edit open now (null: none), a number every new edit changes. A command that checks a path before it
+    /// opens it (a tree row, a favorite, Enter in the address box) reads it first: its open ends only that edit (see
+    /// <see cref="NavigateAsync(string, int?)"/> and <see cref="EndAddressEdit"/>), never one begun while it ran.
+    /// </summary>
+    public int? OpenAddressEdit => IsAddressEditing ? _addressEditCount : null;
+
+    /// <summary>Ends the address edit <paramref name="edit"/> (an <see cref="OpenAddressEdit"/> read earlier) if it is still the one open.</summary>
+    public void EndAddressEdit(int? edit)
+    {
+        if (edit is null || OpenAddressEdit != edit)
+            return;
+        AddressInputText = CurrentPath;
+        IsAddressEditing = false;
+    }
 
     /// <summary>From this many items on, the quick filter waits for a pause in typing.</summary>
     public const int DeferQuickFilterFromItems = 3000;
@@ -270,6 +335,7 @@ public partial class BrowserTabViewModel : ObservableObject, IDisposable
     {
         DetachWatcher();
         IsSearchTab = true;
+        _showsSearchResults = true;
         Title = $"Search: {queryLabel}";
         CurrentPath = scopePath;
         AddressInputText = $"search://{queryLabel}";
@@ -278,11 +344,12 @@ public partial class BrowserTabViewModel : ObservableObject, IDisposable
 
         _allItems.Clear();
         DisplayedItems.Clear();
+        UpdateSelection([]); // the list does not clear the tab's selection when rows leave it
         TotalItemCount = 0;
         DisplayedItemCount = 0;
         OnPropertyChanged(nameof(ItemCountSummary));
         UpdateNavigationCapabilities();
-        FolderNavigated?.Invoke(false);
+        RaiseFolderNavigated(false);
     }
 
     /// <summary>The search filling this tab, while it runs.</summary>
@@ -348,8 +415,37 @@ public partial class BrowserTabViewModel : ObservableObject, IDisposable
         NavigateAsync(targetPath, recordHistory, selectPathAfterLoad is null ? null : [selectPathAfterLoad]);
 
     /// <param name="selectPathsAfterLoad">Items to select once the folder is listed; the first one becomes <see cref="SelectedItem"/>.</param>
-    public async Task<bool> NavigateAsync(string targetPath, bool recordHistory, IReadOnlyList<string>? selectPathsAfterLoad)
+    public Task<bool> NavigateAsync(string targetPath, bool recordHistory, IReadOnlyList<string>? selectPathsAfterLoad) =>
+        LoadFolderAsync(targetPath, recordHistory, selectPathsAfterLoad, keepSelectionAtLanding: false);
+
+    /// <summary>
+    /// An open the user asked for before a check of the path (a tree row, a favorite, a typed path): when it lands it
+    /// ends only the address edit that was open when it was asked for (<paramref name="addressEditAtRequest"/>, the
+    /// <see cref="OpenAddressEdit"/> read then), not one begun during the check or the listing.
+    /// </summary>
+    public Task<bool> NavigateAsync(string targetPath, int? addressEditAtRequest) =>
+        LoadFolderAsync(targetPath, recordHistory: true, null, keepSelectionAtLanding: false,
+            continuedOpen: new AddressEditRule(Keep: false, addressEditAtRequest));
+
+    /// <param name="keepSelectionAtLanding">
+    /// A reload of the folder on screen: select what is selected when the listing is in (clicks made while it was
+    /// listed count), instead of <paramref name="selectPathsAfterLoad"/>.
+    /// </param>
+    /// <param name="keepAddressEdit">Not the user's open (a folder following its move): an address being typed stays.</param>
+    /// <param name="continuedOpen">
+    /// This load carries on an open that a folder move sent elsewhere (<see cref="FollowMovedFolderAsync"/>), or one asked
+    /// for before a check of its path (<see cref="NavigateAsync(string, int?)"/>): the address edit is treated as that open
+    /// would have treated it, not by what is open now.
+    /// </param>
+    private async Task<bool> LoadFolderAsync(
+        string targetPath, bool recordHistory, IReadOnlyList<string>? selectPathsAfterLoad, bool keepSelectionAtLanding,
+        bool keepAddressEdit = false, AddressEditRule? continuedOpen = null)
     {
+        // A closed tab is never listed or watched again: a copy of the tab list taken before an await (F5, a rename,
+        // a command that captured its tab) may still hold it, and a load would re-create its folder watcher.
+        if (_disposed)
+            return false;
+
         string normalized = PathValidator.NormalizePath(targetPath);
         if (string.IsNullOrWhiteSpace(normalized))
         {
@@ -361,6 +457,11 @@ public partial class BrowserTabViewModel : ObservableObject, IDisposable
         IsSearchTab = false;
         string? previousPath = string.IsNullOrEmpty(CurrentPath) ? null : CurrentPath;
         bool isSamePath = previousPath is not null && PathValidator.PathsEqual(previousPath, normalized);
+        // A search tab is at its scope folder, but its results are not that folder: listing it there (the tree's row, the
+        // breadcrumb, the address bar, or a reload that replaces that open before it lands) opens a folder. The quick
+        // filter is cleared, no selection is carried over, and FolderNavigated (top left) and the directory change are
+        // raised. The message, put-off reload and address edit still go by the path.
+        bool replacesTheList = !isSamePath || _showsSearchResults;
 
         var cts = CancellationHelper.Replace(ref _loadCts);
 
@@ -384,6 +485,10 @@ public partial class BrowserTabViewModel : ObservableObject, IDisposable
             ErrorMessage = null;
         }
         _loadingPath = normalized;
+        _loadingRecordsHistory = recordHistory;
+        _loadingSelectPaths = selectPathsAfterLoad;
+        var addressEdit = continuedOpen ?? new AddressEditRule(keepAddressEdit, IsAddressEditing ? _addressEditCount : null);
+        _loadingAddressEdit = addressEdit;
         // This load lists the folder after every change seen so far; only changes from here on need another pass.
         _refreshAfterLoad = false;
         if (isSamePath)
@@ -428,17 +533,38 @@ public partial class BrowserTabViewModel : ObservableObject, IDisposable
                 return false;
             }
 
+            // Read now, on the UI thread, when the listing is in, not when the reload started: clicks made while a slow
+            // folder was listed are what the user wants kept. Read before IsUnavailable and _sessionSelectPath are reset
+            // below (CurrentSelectionPaths falls back to an unavailable restored tab's saved selection) and before
+            // ApplyFilterAndSort replaces the rows. Nothing awaits between here and there. The items asked for are read
+            // from _loadingSelectPaths (this load's, as it was not cancelled): a folder move meanwhile renamed them.
+            IReadOnlyList<string>? toSelect = keepSelectionAtLanding && !replacesTheList ? CurrentSelectionPaths() : _loadingSelectPaths;
+
+            // The folder the tab leaves is the one on screen now: a move of it while this load ran gave it a new name
+            // (FollowMovedFolderAsync), and Back must lead there, not to the old name.
+            string? leaving = string.IsNullOrEmpty(CurrentPath) ? null : CurrentPath;
             SettleHistoryStep(openedFolder: recordHistory ? null : result.NormalizedPath);
-            if (recordHistory && !string.IsNullOrEmpty(previousPath) && !isSamePath)
+            if (recordHistory && leaving is not null && !isSamePath && !PathValidator.PathsEqual(leaving, result.NormalizedPath))
             {
-                _backHistory.Push(previousPath);
+                _backHistory.Push(leaving);
                 _forwardHistory.Clear();
             }
 
             CurrentPath = result.NormalizedPath;
             _reloadIfOpenFails = false;
-            AddressInputText = result.NormalizedPath;
-            IsAddressEditing = false;
+            // Opening another folder ends an address edit that was open when the open began (Enter, Back while typing).
+            // A reload of the folder on screen, a folder following its move, or an open that began before the edit
+            // leaves the typing alone; a box nobody has typed in yet shows the folder now open. Enter on the folder on
+            // screen is closed by MainViewModel.NavigateToPathAsync.
+            if (!IsAddressEditing || (!isSamePath && !addressEdit.Keep && addressEdit.EditAtStart == _addressEditCount))
+            {
+                AddressInputText = result.NormalizedPath;
+                IsAddressEditing = false;
+            }
+            else if (!isSamePath && string.Equals(AddressInputText, leaving, StringComparison.OrdinalIgnoreCase))
+            {
+                AddressInputText = result.NormalizedPath;
+            }
             IsUnavailable = false;
             _sessionPath = null;
             _sessionSelectPath = null;
@@ -447,11 +573,12 @@ public partial class BrowserTabViewModel : ObservableObject, IDisposable
             UpdateTitleAndBreadcrumbs(result.NormalizedPath);
 
             _allItems = result.Items.ToList();
+            _showsSearchResults = false;
             TotalItemCount = _allItems.Count;
-            if (!isSamePath)
+            if (replacesTheList)
                 ClearQuickFilterForNewFolder();
 
-            ApplyFilterAndSort(selectPathsAfterLoad);
+            ApplyFilterAndSort(toSelect);
             ApplyCollectionGrouping();
             _loadedFolderStamp = result.FolderStampUtc;
             EnsureWatcher(result.NormalizedPath);
@@ -459,10 +586,10 @@ public partial class BrowserTabViewModel : ObservableObject, IDisposable
             _settingsService.RecordRecentFolder(result.NormalizedPath);
             _onItemsLoaded?.Invoke(this);
 
-            if (!isSamePath)
+            if (replacesTheList)
             {
-                _onDirectoryChanged?.Invoke(this, previousPath, result.NormalizedPath);
-                FolderNavigated?.Invoke(selectPathsAfterLoad is { Count: > 0 });
+                _onDirectoryChanged?.Invoke(this, leaving, result.NormalizedPath);
+                RaiseFolderNavigated(selectPathsAfterLoad is { Count: > 0 });
             }
 
             return true;
@@ -477,6 +604,7 @@ public partial class BrowserTabViewModel : ObservableObject, IDisposable
             {
                 IsLoading = false;
                 _loadingPath = null;
+                _loadingSelectPaths = null;
                 if (_refreshAfterLoad && !_disposed)
                 {
                     // Something changed while this load was listing the folder, so the list may already be stale.
@@ -487,7 +615,7 @@ public partial class BrowserTabViewModel : ObservableObject, IDisposable
         }
     }
 
-    /// <param name="preserveSelection">Keep every selected item selected (reloads replace the item instances).</param>
+    /// <param name="preserveSelection">Keep the selection as it is when the listing lands (reloads replace the item instances).</param>
     /// <param name="explicitSelectPath">Select this item instead, e.g. a folder just created.</param>
     /// <param name="explicitSelectPaths">Select these items instead, e.g. the files a copy just made.</param>
     public async Task RefreshAsync(
@@ -500,19 +628,87 @@ public partial class BrowserTabViewModel : ObservableObject, IDisposable
         // The tab is on its way to another folder: reloading this one would cancel that and bring the tab back here
         // (a copy into this folder finishing just as the user opens another one). Reload once that load ends instead:
         // the folder it opened, with settings changed meanwhile, or this one again if it could not open.
-        if (IsLoading && _loadingPath is not null && !PathValidator.PathsEqual(_loadingPath, CurrentPath))
+        if (IsOpeningAnotherFolder)
         {
             _refreshAfterLoad = true;
             _reloadIfOpenFails = true;
             return;
         }
 
-        IReadOnlyList<string>? toSelect =
+        IReadOnlyList<string>? explicitPaths =
             explicitSelectPaths is { Count: > 0 } ? explicitSelectPaths
             : explicitSelectPath is not null ? [explicitSelectPath]
-            : preserveSelection ? CurrentSelectionPaths()
             : null;
-        await NavigateAsync(CurrentPath, recordHistory: false, toSelect);
+        // Explicit items (a new folder, the files a copy made, a renamed item) win; otherwise what is selected when the
+        // listing lands is kept, not what was selected when the reload started.
+        await LoadFolderAsync(CurrentPath, recordHistory: false, explicitPaths,
+            keepSelectionAtLanding: explicitPaths is null && preserveSelection);
+    }
+
+    /// <summary>The tab is on its way to a folder other than the one on screen (a reload of that folder does not count).</summary>
+    public bool IsOpeningAnotherFolder =>
+        IsLoading && _loadingPath is not null && !PathValidator.PathsEqual(_loadingPath, CurrentPath);
+
+    /// <summary>The tab is listing <paramref name="path"/> right now (an open of it or a reload).</summary>
+    public bool IsOpening(string? path) =>
+        IsLoading && _loadingPath is not null && PathValidator.PathsEqual(_loadingPath, path);
+
+    /// <summary>
+    /// The folder <paramref name="oldPath"/> was renamed or moved to <paramref name="newPath"/>. A tab showing it, or a
+    /// folder inside it, goes to the new place, and an open heading into it goes on there. While the tab opens a
+    /// folder elsewhere, the folder on screen only takes its new name (as <see cref="RefreshAsync"/> puts its reload
+    /// off): that open goes on, and if it fails, the folder is reloaded at its new place keeping the open's message
+    /// once. An address being typed stays. Back/Forward entries are not renamed (as before).
+    /// </summary>
+    public Task FollowMovedFolderAsync(string oldPath, string newPath) => FollowMovedFoldersAsync([(oldPath, newPath)]);
+
+    /// <summary>
+    /// <see cref="FollowMovedFolderAsync"/> for folders renamed all at once (a batch rename and its undo). Every path the
+    /// tab holds is moved once, by the closest moved folder at or above it, and the tab decides once. Following the
+    /// pairs one by one moved the open that the first pair started again with the next pair, so a batch that shifts
+    /// names along (01 to 02, 02 to 03) or swaps two sent a tab in 01 on to 03, another shot's folder. Moves that come
+    /// one after another (two calls) do chain: the second one moves the folder the first one went to.
+    /// </summary>
+    public Task FollowMovedFoldersAsync(IReadOnlyCollection<(string From, string To)> moves)
+    {
+        if (_disposed || IsSearchTab || moves.Count == 0)
+            return Task.CompletedTask;
+
+        string? shown = PathValidator.MovedPath(CurrentPath, moves);
+        if (!IsOpeningAnotherFolder)
+        {
+            return shown is null
+                ? Task.CompletedTask
+                : LoadFolderAsync(shown, recordHistory: false, null, keepSelectionAtLanding: false, keepAddressEdit: true);
+        }
+
+        if (shown is not null)
+        {
+            // The list stays as it is until the open ends; only the name of the folder on screen changes.
+            DetachWatcher(); // it watched the old place
+            if (!IsAddressEditing || string.Equals(AddressInputText, CurrentPath, StringComparison.OrdinalIgnoreCase))
+                AddressInputText = shown;
+            CurrentPath = shown;
+            UpdateTitleAndBreadcrumbs(shown);
+            UpdateNavigationCapabilities();
+            _reloadIfOpenFails = true; // a failed open reloads it there (and keeps the open's message once)
+        }
+
+        // The items the open selects when it lands go by their new names (Up from the folder that was renamed selects
+        // it), whether or not the open itself is sent on.
+        _loadingSelectPaths = _loadingSelectPaths?.Select(p => PathValidator.MovedPath(p, moves) ?? p).ToList();
+
+        if (PathValidator.MovedPath(_loadingPath, moves) is { } opening)
+        {
+            // The open was heading into the moved folder, which is gone from there: it goes on to the new place, and
+            // treats an address being typed as the open did (one that began before the edit leaves it alone).
+            if (PathValidator.MovedPath(_historyStepTarget, moves) is { } stepTarget)
+                _historyStepTarget = stepTarget;
+            return LoadFolderAsync(opening, _loadingRecordsHistory, _loadingSelectPaths, keepSelectionAtLanding: false,
+                continuedOpen: _loadingAddressEdit);
+        }
+
+        return Task.CompletedTask;
     }
 
     /// <summary>The selected items' paths, the focused one (<see cref="SelectedItem"/>) first.</summary>

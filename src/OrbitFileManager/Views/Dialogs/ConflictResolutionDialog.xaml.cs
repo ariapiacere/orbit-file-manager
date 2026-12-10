@@ -13,6 +13,7 @@ public partial class ConflictResolutionDialog : Window
     public ConflictResolutionDialog(FileConflictContext context, bool useDarkTitleBar)
     {
         InitializeComponent();
+        PreviewKeyDown += KeyRouting.IgnoreHeldEnter; // a held Enter does not press Keep Both
 
         ItemNameText.Text = Path.GetFileName(context.DestinationPath);
         SourceDetailsText.Text = FormatDetails(context.IsDirectory, context.SourceSize, context.SourceModified, context.SourcePath);

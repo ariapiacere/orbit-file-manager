@@ -8,16 +8,17 @@
 
 - **UI & Presentation**: Native WPF (`PerMonitorV2` high-DPI aware, virtualized `ListView` / `GridView` and a virtualizing wrap panel for the icon views, runtime Dark/Light `ResourceDictionary` switching, Win32 DWM dark titlebar integration).
 - **MVVM Layer**: `MainViewModel`, `BrowserPaneViewModel`, `BrowserTabViewModel`, and `FolderTreeNodeViewModel` powered by `CommunityToolkit.Mvvm`.
-- **Folder tree**: its own resizable area at the bottom of the sidebar (drag the bar above it; double-click resets; Mini mode hides it). Rows are virtualized, and folders are read off the UI thread, so expanding a folder with 25,000 subfolders shows them in a fraction of a second without freezing the window. Expand arrows are settled in the background (network folders all show one until expanded), and a folder that could not be read (offline share, drive not ready) keeps its arrow and is read again on the next expand. A folder opens when you click it or move to it with the arrow keys, including a second click on the folder already selected.
+- **Folder tree**: its own resizable area at the bottom of the sidebar (drag the bar above it; double-click resets; Mini mode hides it). Rows are virtualized, and folders are read off the UI thread, so expanding a folder with 25,000 subfolders shows them in a fraction of a second without freezing the window. Expand arrows are settled in the background (network folders all show one until expanded), and a folder that could not be read (offline share, drive not ready) keeps its arrow and is read again on the next expand. A folder opens when you click it or move to it with the arrow keys, including a second click on the folder already selected. In the tree, `Enter` opens the selected folder (pressing it again while that folder is still opening does not start over); `Delete`, `Shift+Delete`, `F2`, `Ctrl+C` and `Ctrl+X` do nothing there, and `Ctrl+V` pastes only when the tab shows the selected folder (otherwise the status bar says to press `Enter` first).
 - **Services Layer**:
   - `FileBrowserService` & `ShellIntegrationService`: Low-allocation `FileSystemEnumerable`, `FileSystemWatcher` external change tracking, `SHGetFileInfo` icons/types, `ShellExecuteEx` native Properties dialog, and Explorer `CF_HDROP` + `Preferred DropEffect` clipboard interop.
   - `FileOperationQueue` & `FileCopier`: every copy and move goes through one background channel worker queue with byte-level progress, transfer speed, ETA, Pause/Resume (`ManualResetEventSlim`), Cancel, conflict resolution (`Skip`, `Overwrite`, `Keep Both` + *Apply to All*), same-drive moves by rename, and staged copies: `CopyFileEx` into a `.{guid}.orbit_part` file (all data streams, so the downloaded-from-the-internet mark stays; attributes, created and modified dates; names up to the 255-character limit), flushed to disk, then renamed into place. Copied folders keep their attributes and dates. Before anything is replaced or deleted, the queue checks file identity (volume serial + file id), so the same folder reached under another spelling (a mapped drive and its `\\server\share` path, a `subst` drive, a junction) or a file in the destination that is the same file (a hard link) is never copied onto itself and then deleted: a move there is skipped, and a copy gets a " - Copy" name.
   - `FileOperationService`: create, rename, delete and the Explorer clipboard. A junction or symbolic link is removed as the link only, never what it points to; other reparse points (cloud-sync placeholders, deduplicated files) are ordinary items (`FileLinks`: the reparse tag's name-surrogate bit). Permanent delete clears read-only on every file and folder inside, hidden and system ones included, so a git repository goes in one go (`FileDeleter`). Shared folders, mapped network drives and removable drives (USB flash drives, memory cards) have no Recycle Bin, so a delete there always asks as a permanent delete (`NetworkPaths.HasNoRecycleBin`), except inside a user's known folder (Documents, Desktop, Pictures…) moved there, which keeps its Recycle Bin as in Explorer; and the status line says what was recycled and what was deleted for good (except an item Windows itself offers to delete for good because it is too large for the Recycle Bin).
   - Paths are taken literally: a name that looks like `%USERNAME%` is that name (only text typed into the address bar or a folder box has `%VARIABLES%` expanded), and names Windows would rewrite, such as `nul` (left behind by some scripts) or a name ending with a dot, are deleted and renamed as they are on disk instead of being mistaken for a device or a neighbouring file. Which names count is asked of Windows itself (Windows 10 also treats names such as `con.h` as devices; Windows 11 does not). Copying or moving such a name, or opening a folder with such a name (Windows would show its neighbour's files), is refused with a message, and nothing is deleted.
-  - `BatchRenameService`: Two-column live preview, prefix/suffix/base override, text/Regex replace (with regex timeout protection), capitalization, sequential numbering, character removal, collision & reserved Windows device name validation (each folder read once, so the preview keeps up with typing on thousands of items), two-step execution that gives every item its original name back if any step fails, and verified Undo (`Ctrl+Z`).
+  - `BatchRenameService`: Two-column live preview, prefix/suffix/base override, text/Regex replace (with regex timeout protection), capitalization, sequential numbering, character removal, collision & reserved Windows device name validation (each folder read once, so the preview keeps up with typing on thousands of items), two-step execution that gives every item its original name back if any step fails, and verified Undo (`Ctrl+Z`). One rename or undo runs at a time; pressing `Ctrl+M` or `Ctrl+Z` again meanwhile only shows a status message. **Apply Batch Rename** first checks the names (*Checking…*, Cancel still works), then renames (*Renaming…*): the window cannot be closed then and closes by itself when done; a failure keeps it open with the error.
   - `SearchQueryParser` & `FileSearchService`: Boolean AST parser (`AND`, `OR`, `NOT`, parentheses) with streaming incremental results into dedicated search tabs, regex backtracking timeouts, and saved JSON presets. Each search tab runs its own `SearchSession` (spinner on the tab; **Stop search** keeps what was found; closing the tab or opening a folder in it stops the search). Matches reach the window in batches at most every 150 ms, without blocking it, and Delete and other searches keep working meanwhile.
-  - `PreviewService` & `ThumbnailService`: `IShellItemImageFactory` shell thumbnails with bounded LRU caching, zoomable/checkerboard image preview (large photos decoded once at preview size; previews wait for a moving selection to settle), non-locking 64 KB text/code preview, PDF header/page visual preview, Windows Property System (`IPropertyStore`) audio/video metadata, and binary PE/hex signature inspection.
-  - `ChecksumService`, `DuplicateFinderService`, `FolderSizeAnalyzerService`, `ShortcutService`: Single-pass streaming MD5/SHA-1/SHA-256/SHA-512 calculator, 3-stage byte-exact duplicate finder, junction-safe recursive disk usage analyzer, and customizable shortcuts.
+  - `PreviewService` & `ThumbnailService`: `IShellItemImageFactory` shell thumbnails with bounded LRU caching, zoomable/checkerboard image preview (large photos decoded once at preview size; previews wait for a moving selection to settle), non-locking 64 KB text/code preview, PDF header/page visual preview, Windows Property System (`IPropertyStore`) audio/video metadata, and binary PE/hex signature inspection. Thumbnails load in one job per tab, only for the tabs on screen: a tab hidden behind another stops loading them and goes on when it is shown again. A reload keeps the preview (and its zoom) of a file that did not change; `F5` and Orbit's own operations on the file decode it again, and a preview that could not read the file (a locked file, for example) is tried again on the next reload.
+  - `ChecksumService`, `DuplicateFinderService`, `FolderSizeAnalyzerService`, `ShortcutService`: Single-pass streaming MD5/SHA-1/SHA-256/SHA-512 calculator, 3-stage byte-exact duplicate finder (its window cannot be closed while it moves the checked files to the Recycle Bin or deletes them; afterwards the tabs showing their folders reload), junction-safe recursive disk usage analyzer, and customizable shortcuts.
+  - `MetadataStoreService`: color tags and notes per file or folder (`item_metadata.json`); they move with the item when Orbit renames or moves it. A note saves itself, to the item it was typed for, when you select another item, click outside the note box or close Orbit (**Save Note** still works). If `item_metadata.json` cannot be written, the status bar says so and the note is kept until Orbit closes.
 
 ### Where Orbit keeps its data
 
@@ -71,7 +72,7 @@ dotnet build OrbitFileManager.sln -c Release
 dotnet test OrbitFileManager.sln
 
 # 3. UI checks with real windows, needs Git Bash (see tools/ui-harness/README.md)
-& "$env:ProgramFiles\Gitinash.exe" tools/ui-harness/runall.sh
+& "$env:ProgramFiles\Git\bin\bash.exe" tools/ui-harness/runall.sh
 
 # 4. Launch in development mode
 dotnet run --project src/OrbitFileManager/OrbitFileManager.csproj
@@ -115,15 +116,15 @@ Shortcuts marked *(Customizable)* can be rebound in **Settings → Keyboard Shor
 | `Ctrl+T` | New Tab *(Customizable)* |
 | `Ctrl+W` / Middle-Click Tab | Close Active Tab *(Customizable)* |
 | `Ctrl+Shift+T` | Reopen Closed Tab *(Customizable)* |
-| `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / Previous Tab |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / Previous Tab (each tab keeps its own selection and scroll position) |
 | `Alt+Left` / `Alt+Right` / `Alt+Up` | Back / Forward / Parent Folder (a folder that cannot open keeps its place in the history, so you can try again) |
-| `Ctrl+L` / `Alt+D` | Edit Address Bar |
+| `Ctrl+L` / `Alt+D` | Edit Address Bar (a reload of the folder keeps what you are typing; switching tabs ends the edit) |
 | `Ctrl+F` | Focus Quick Filter *(Customizable)*; the filter clears when another folder opens |
 | `Ctrl+Shift+F` | Open Advanced Search Dialog *(Customizable)* |
 | `Ctrl+Shift+D` | Toggle Dual-Pane Mode *(Customizable)* |
 | `F6` | Switch Active Pane *(Customizable)* |
 | `F2` / `Ctrl+M` | Rename Item / Batch Rename Tool *(Customizable)* |
-| `Ctrl+Z` | Undo Last Batch Rename |
+| `Ctrl+Z` | Undo Last Batch Rename (one at a time; the status bar says when there is nothing to undo) |
 | `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copy / Cut / Paste (Windows Explorer compatible). A cut leaves the clipboard once its move is done; anything that could not move stays cut, so you can paste it again |
 | Type a name / repeat its first character | Jump to a matching file or folder / cycle matches (all view modes) |
 | `Ctrl+Shift+C` | Copy Full Path(s) |
@@ -133,7 +134,9 @@ Shortcuts marked *(Customizable)* can be rebound in **Settings → Keyboard Shor
 | `Ctrl+Shift+U` | Duplicate File Finder *(Customizable)* |
 | `Ctrl+Shift+Z` | Folder Size Analyzer *(Customizable)* |
 | `Ctrl+Shift+K` | File Checksum Calculator *(Customizable)* |
-| `F5` / `Alt+Enter` | Refresh Workspace / Native Windows Properties |
+| `F5` / `Alt+Enter` | Refresh Workspace (the tabs on screen first, the others in the background) / Native Windows Properties |
+
+Keys act on the active pane and on the control that has the keyboard focus. After a mouse click on a toolbar button the file-list keys still act on the list; a button or box reached with `Tab` or the arrow keys keeps `Enter`, `Delete` and `F2` for itself. A pane becomes active when you click in it, when its file list gets the keyboard focus or when its context menu opens, never by a key press alone. Holding a key down runs a command once (delete, paste, rename, a tool, `Enter` on a button), and a held `Enter` cannot answer the dialog it opened; moving around (`Backspace`, `Ctrl+Tab`, `Alt+Left`/`Right`/`Up`) repeats. A tool shortcut pressed again while that tool is still running shows a status message instead of starting it twice.
 
 ---
 
@@ -154,7 +157,7 @@ Use a disposable test folder (never test destructive operations on production da
 4. **Permission & Locked File Errors**:
    - Navigate into a restricted OS folder (e.g. `C:\System Volume Information`) or attempt to rename a file held open exclusively by another process; confirm Orbit logs the warning and displays a clean error message without crashing.
 5. **External File Modifications (`FileSystemWatcher`)**:
-   - While viewing a folder in Orbit, create or rename a file in that folder using PowerShell or Notepad; confirm Orbit automatically refreshes the tab within ~400 ms while preserving selection.
+   - While viewing a folder in Orbit, create or rename a file in that folder using PowerShell or Notepad; confirm Orbit automatically refreshes the tab within ~400 ms while preserving the selection, the scroll position, the preview and anything being typed in the address bar or the note box.
 6. **Unicode & Long Paths**:
    - Create folders and files containing Thai, Japanese, emoji, and accented characters (`โปรเจกต์_テスト_🚀.txt`) nested >260 characters deep (enabled via `longPathAware` in `app.manifest`), then preview, batch-rename, and calculate SHA-256 checksums.
 7. **High-Density Folders (10,000–100,000 Items)**:

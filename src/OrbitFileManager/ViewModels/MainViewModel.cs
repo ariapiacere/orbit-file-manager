@@ -16,6 +16,7 @@ using System.Collections.Specialized;
 using System.ComponentModel;
 using System.IO;
 using System.Windows;
+using System.Windows.Threading;
 
 namespace OrbitFileManager.ViewModels;
 
@@ -47,19 +48,22 @@ public partial class MainViewModel : ObservableObject, IDisposable
     private readonly List<FileOperationJob> _cutPastesRunning = []; // UI thread only
     private CancellationTokenSource? _previewCts;
     private long _lastPreviewRequest;
-    private FileEntryItem? _previewLoadingItem;
+    // The file CurrentPreview shows or is loading: the same, unchanged file selected again (a reload lists it as a new
+    // item) keeps its preview and zoom. Cleared where a file may have changed without its size or date changing.
+    private (string Path, long? Size, DateTime Modified)? _previewKey;
+    private bool _previewQueued;
 
     /// <summary>When the selection moves again within <see cref="PreviewMovingWindow"/>, the preview waits this long for
     /// it to settle, so holding an arrow key through a folder of photos decodes the one it stops on, not each one.</summary>
     private static readonly TimeSpan PreviewSettleDelay = TimeSpan.FromMilliseconds(120);
     private static readonly TimeSpan PreviewMovingWindow = TimeSpan.FromMilliseconds(250);
     private CancellationTokenSource? _operationCts;
-    private CancellationTokenSource? _thumbnailsCts;
 
     /// <summary>Searches running now, one per search tab (UI thread only).</summary>
     private readonly List<SearchSession> _searches = [];
     private readonly IUiDispatcher _ui = WpfUiDispatcher.ForCurrentApp();
-    private BrowserTabViewModel? _thumbnailsTab;
+    /// <summary>One thumbnail job per tab on screen (hidden and closed tabs stop).</summary>
+    private readonly ThumbnailsOnScreen _thumbnails;
     private BrowserTabViewModel? _subscribedActiveTab;
     private bool _isSyncingNavigation;
     private bool _disposed;
@@ -122,8 +126,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty]
     private FilePreviewData _currentPreview = new() { Kind = PreviewKind.None };
 
-    [ObservableProperty]
-    private string _selectedItemNote = string.Empty;
+    /// <summary>The preview pane's note box, tied to the item its text was typed for.</summary>
+    public ItemNoteEditor NoteBox { get; }
 
     [ObservableProperty]
     private double _imageZoom = 1.0;
@@ -258,6 +262,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         _favoritesService = favoritesService;
         _sessionService = sessionService;
         _metadataService = metadataService;
+        NoteBox = new ItemNoteEditor(metadataService);
         _browserService = browserService;
         _shellService = shellService;
         _fileOperationService = fileOperationService;
@@ -273,8 +278,6 @@ public partial class MainViewModel : ObservableObject, IDisposable
         _dialogService = dialogService;
         _themeService = themeService;
         _logger = logger;
-
-        TabThumbnailsLoader = TriggerThumbnailLoadForTab;
 
         _operationQueue.ConflictResolver = _dialogService.ResolveConflictAsync;
         _operationQueue.OnJobFinishedRefresh = async job =>
@@ -310,6 +313,9 @@ public partial class MainViewModel : ObservableObject, IDisposable
         RightPane.PropertyChanged += OnPanePropertyChanged;
         LeftPane.Tabs.CollectionChanged += OnPaneTabsChanged;
         RightPane.Tabs.CollectionChanged += OnPaneTabsChanged;
+        _thumbnails = new ThumbnailsOnScreen(LeftPane, RightPane, () => IsDualPane,
+            new TabThumbnailJobs(_thumbnailService.PopulateThumbnailsForTabAsync));
+        TabThumbnailsLoader = _thumbnails.ItemsChanged;
         PropertyChanged += OnSessionLayoutPropertyChanged;
 
         _activePane = LeftPane;
@@ -427,12 +433,11 @@ public partial class MainViewModel : ObservableObject, IDisposable
             _subscribedActiveTab.PropertyChanged += OnActiveTabPropertyChanged;
             _subscribedActiveTab.MarkCutItems(_activeCutPaths);
             UpdateDriveSpaceSummary(_subscribedActiveTab.CurrentPath);
-            _ = RefreshPreviewAsync(_subscribedActiveTab.SelectedItem);
+            QueuePreviewRefresh();
         }
         else
         {
-            CurrentPreview = new FilePreviewData { Kind = PreviewKind.None };
-            SelectedItemNote = string.Empty;
+            _ = RefreshPreviewAsync(null); // no await on this path: clears the preview and points the note box at nothing now
             DriveSpaceSummary = string.Empty;
         }
 
@@ -443,7 +448,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     public void NotifyActiveSelectionChanged()
     {
         if (ActiveTab is not null)
-            _ = RefreshPreviewAsync(ActiveTab.SelectedItem);
+            QueuePreviewRefresh();
     }
 
     private void OnActiveTabPropertyChanged(object? sender, PropertyChangedEventArgs e)
@@ -460,7 +465,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 break;
 
             case nameof(BrowserTabViewModel.SelectedItem):
-                _ = RefreshPreviewAsync(tab.SelectedItem);
+                QueuePreviewRefresh();
                 break;
 
             case nameof(BrowserTabViewModel.CurrentPath):
@@ -470,7 +475,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
             case nameof(BrowserTabViewModel.ViewMode) when tab.ViewMode != BrowserViewMode.Thumbnails:
                 // Stop making thumbnails now, not after the folder is read again for the new view.
-                TriggerThumbnailLoadForTab(tab);
+                _thumbnails.Stop(tab);
                 break;
         }
     }
@@ -497,14 +502,18 @@ public partial class MainViewModel : ObservableObject, IDisposable
         string? previousPath,
         string newPath)
     {
+        // A tab not on screen (a folder followed after a move, a typed path that opens in the tab it was typed in after
+        // a switch to another tab) neither sets the drive summary nor steers the other pane.
+        bool shownTab = ReferenceEquals(sourceTab, sourcePane.ActiveTab);
         if (ReferenceEquals(sourcePane, ActivePane))
         {
-            UpdateDriveSpaceSummary(newPath);
+            if (shownTab)
+                UpdateDriveSpaceSummary(newPath);
             SyncRecentFoldersFromSettings();
         }
 
         // Synchronized Dual-Pane Navigation
-        if (!IsDualPane || !IsSyncNavigationEnabled || _isSyncingNavigation || string.IsNullOrEmpty(previousPath))
+        if (!shownTab || !IsDualPane || !IsSyncNavigationEnabled || _isSyncingNavigation || string.IsNullOrEmpty(previousPath))
             return;
 
         var otherPane = ReferenceEquals(sourcePane, LeftPane) ? RightPane : LeftPane;
@@ -795,6 +804,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     {
         if (!value && IsComparingPanes)
             StopComparingPanes();
+        _thumbnails.Sync(); // the right pane's tab is shown or hidden
     }
 
     [RelayCommand]
@@ -825,11 +835,12 @@ public partial class MainViewModel : ObservableObject, IDisposable
     [RelayCommand]
     public async Task SwapPanesAsync()
     {
-        if (!IsDualPane || LeftPane.ActiveTab is null || RightPane.ActiveTab is null)
+        // The two tabs on screen now: a tab switched to while the folders load is not the one swapped.
+        if (!IsDualPane || LeftPane.ActiveTab is not { } leftTab || RightPane.ActiveTab is not { } rightTab)
             return;
 
-        string leftPath = LeftPane.ActiveTab.CurrentPath;
-        string rightPath = RightPane.ActiveTab.CurrentPath;
+        string leftPath = leftTab.CurrentPath;
+        string rightPath = rightTab.CurrentPath;
         if (string.IsNullOrEmpty(leftPath) || string.IsNullOrEmpty(rightPath))
             return;
 
@@ -837,8 +848,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
         IsSyncNavigationEnabled = false;
         try
         {
-            await LeftPane.ActiveTab.NavigateAsync(rightPath);
-            await RightPane.ActiveTab.NavigateAsync(leftPath);
+            // Both at once: an offline side does not hold up the other.
+            await Task.WhenAll(leftTab.NavigateAsync(rightPath), rightTab.NavigateAsync(leftPath));
             StatusMessage = "Swapped Left and Right pane locations.";
         }
         finally
@@ -1046,48 +1057,99 @@ public partial class MainViewModel : ObservableObject, IDisposable
             await ActiveTab.GoUpAsync();
     }
 
+    /// <summary>
+    /// F5: the tabs on screen reload first and the status says so once they are done; the other tabs and the drives
+    /// reload in the background (a hidden tab or a mapped drive on an offline server holds up nothing).
+    /// </summary>
     [RelayCommand]
     public async Task RefreshAsync()
     {
+        _previewKey = null; // F5 decodes the selected preview again
         PathProbe.Reset(); // F5 asks offline servers again
         NetworkPaths.Reset(); // and reads drive types again (a letter may have been remapped)
-        Task drives = RefreshDrivesAndTreeAsync(); // an offline mapped drive must not hold up the open folders
-        foreach (var tab in GetAllOpenTabs())
-            await tab.RefreshAsync(preserveSelection: true);
-        await drives;
+        _ = ObserveAsync(RefreshDrivesAndTreeAsync(), "Drives"); // a newer rebuild replaces it
+
+        // Through tab.RefreshAsync, never NavigateAsync(CurrentPath): a tab opening another folder puts its reload off.
+        var (shown, others) = WorkspaceRefresh.Start(ShownTabs(), GetAllOpenTabs().ToList(),
+            tab => tab.RefreshAsync(preserveSelection: true), WorkspaceRefresh.OthersAfter);
+        _ = ObserveAsync(others, "Refresh");
+        await shown;
 
         StatusMessage = "Refreshed workspace.";
     }
 
+    /// <summary>The tabs on screen: each pane's active tab, the right pane's only in dual-pane mode.</summary>
+    private List<BrowserTabViewModel> ShownTabs() => ThumbnailsOnScreen.ShownTabs(LeftPane, RightPane, IsDualPane);
+
+    /// <summary>Work nothing awaits: a failure is logged instead of going unobserved.</summary>
+    private async Task ObserveAsync(Task work, string area)
+    {
+        try
+        {
+            await work;
+        }
+        catch (Exception ex)
+        {
+            _logger.Error(area, "Background refresh failed.", ex);
+        }
+    }
+
     [RelayCommand]
-    public async Task NavigateToPathAsync(string? path)
+    public Task NavigateToPathAsync(string? path) => OpenPathAsync(path, pathChecked: null);
+
+    /// <summary><see cref="NavigateToPathAsync"/>, telling the caller when the check of the path is over.</summary>
+    /// <param name="pathChecked">
+    /// Called once the path is checked. From then on the open has reached a tab (the one it was asked from, or a new
+    /// tab when that one is locked to another folder tree), whose <see cref="BrowserTabViewModel.IsOpening"/> tells
+    /// whether it still lists the folder, or it has ended (a file opened in its program, the tab was closed). Its task
+    /// does not tell: a listing cancelled by a later open can stay stuck in a share's call for many seconds.
+    /// </param>
+    public async Task OpenPathAsync(string? path, Action? pathChecked)
     {
         if (string.IsNullOrWhiteSpace(path))
             return;
 
         string normalized = PathValidator.NormalizePath(path);
+        // The pane and tab the user typed in or clicked for: the check below can take seconds on an offline share, and
+        // a click in the other pane or on another tab meanwhile must not send the folder there.
+        BrowserPaneViewModel pane = ActivePane;
+        BrowserTabViewModel? submittingTab = pane.ActiveTab;
+        // The address edit open now, which Enter in the box submits: this open ends that edit only. One the user begins
+        // while the path is checked or the folder listed (after a click on a tree row, a favorite, a Recent folder) stays.
+        int? submittedEdit = submittingTab?.OpenAddressEdit;
 
         // A file opens in its program. Checked off the UI thread with a time limit: on an offline share the
         // check alone used to freeze the window for ~20 s. If the share does not answer, the folder load below
         // reports it in the tab.
-        if (await PathProbe.GetKindAsync(normalized) == PathKind.File)
+        PathKind kind = await PathProbe.GetKindAsync(normalized);
+        pathChecked?.Invoke();
+        if (kind == PathKind.File)
         {
             var (ok, err) = _shellService.OpenWithDefaultApplication(normalized);
             if (!ok && err is not null)
                 _dialogService.ShowError("Open File", err);
-            if (ActiveTab is not null)
-            {
-                ActiveTab.IsAddressEditing = false;
-                ActiveTab.AddressInputText = ActiveTab.CurrentPath;
-            }
+            if (submittingTab is { IsClosed: false })
+                submittingTab.EndAddressEdit(submittedEdit);
             return;
         }
 
-        bool okNav = await ActivePane.NavigateActiveOrSpawnIfLockedAsync(normalized);
-        if (!okNav && ActiveTab?.ErrorMessage is { } msg)
+        if (submittingTab is { IsClosed: true })
+        {
+            StatusMessage = $"Not opened: the tab {normalized} was meant for was closed.";
+            return;
+        }
+
+        bool okNav = await pane.NavigateOrSpawnIfLockedAsync(submittingTab, normalized, submittedEdit);
+        // Enter on the folder on screen reloads it, and a reload leaves an address being typed alone: the edit that was
+        // submitted ends here (an edit begun since stays).
+        if (okNav)
+            submittingTab?.EndAddressEdit(submittedEdit);
+        if (!okNav && submittingTab is { IsClosed: true })
+            StatusMessage = $"Not opened: the tab {normalized} was meant for was closed.";
+        else if (!okNav && submittingTab?.ErrorMessage is { } msg)
             StatusMessage = msg;
-        else if (okNav && ActiveTab is not null)
-            StatusMessage = $"Opened {ActiveTab.CurrentPath}";
+        else if (okNav)
+            StatusMessage = $"Opened {normalized}";
     }
 
     [RelayCommand]
@@ -1110,8 +1172,10 @@ public partial class MainViewModel : ObservableObject, IDisposable
     [RelayCommand]
     public async Task OpenAdvancedSearchAsync()
     {
+        // The search tab opens in the pane it was asked in (the checks below can take seconds on an offline share).
+        var pane = ActivePane;
         var defaults = new List<string>();
-        string? activePath = ActiveTab?.CurrentPath;
+        string? activePath = pane.ActiveTab?.CurrentPath;
         string? otherPath = IsDualPane ? InactivePane.ActiveTab?.CurrentPath : null;
         if (await PathProbe.DirectoryExistsAsync(activePath))
             defaults.Add(activePath!);
@@ -1133,11 +1197,11 @@ public partial class MainViewModel : ObservableObject, IDisposable
         if (req is null)
             return;
 
-        var searchTab = ActivePane.CreateTabInstance();
+        var searchTab = pane.CreateTabInstance();
         string queryTitle = string.IsNullOrWhiteSpace(req.QueryText) ? "All Items" : req.QueryText;
         searchTab.InitializeAsSearchTab(queryTitle, req.RootLocations[0]);
-        ActivePane.Tabs.Add(searchTab);
-        ActivePane.ActiveTab = searchTab;
+        pane.Tabs.Add(searchTab);
+        pane.ActiveTab = searchTab; // no activation: a pane the user has moved to keeps it
 
         // Not awaited: the search lives in its tab, so the command (and Delete, other searches) are free at once.
         _ = RunSearchAsync(searchTab, req, queryTitle);
@@ -1201,40 +1265,6 @@ public partial class MainViewModel : ObservableObject, IDisposable
             return;
         foreach (var item in items)
             item.IsCutPending = cut.Contains(item.FullPath);
-    }
-
-    private void TriggerThumbnailLoadForTab(BrowserTabViewModel tab)
-    {
-        if (tab.ViewMode != BrowserViewMode.Thumbnails)
-        {
-            // This tab left the Thumbnails view: stop making thumbnails nobody will see.
-            if (ReferenceEquals(_thumbnailsTab, tab))
-            {
-                CancellationHelper.CancelAndClear(ref _thumbnailsCts);
-                _thumbnailsTab = null;
-            }
-            return;
-        }
-
-        _thumbnailsTab = tab;
-        var cts = CancellationHelper.Replace(ref _thumbnailsCts);
-        var snapshot = tab.DisplayedItems.ToList();
-        _ = PopulateThumbnailsAsync(snapshot, cts);
-    }
-
-    private async Task PopulateThumbnailsAsync(List<FileEntryItem> snapshot, CancellationTokenSource cts)
-    {
-        try
-        {
-            await _thumbnailService.PopulateThumbnailsForTabAsync(snapshot, cts.Token);
-        }
-        catch (OperationCanceledException)
-        {
-        }
-        finally
-        {
-            CancellationHelper.Release(ref _thumbnailsCts, cts);
-        }
     }
 
     // ─── Favorites & Workspaces ────────────────────────────────────────────────
@@ -1407,20 +1437,22 @@ public partial class MainViewModel : ObservableObject, IDisposable
     [RelayCommand]
     public async Task OpenSelectedAsync()
     {
-        if (ActiveTab is null || ActiveTab.SelectedItems.Count == 0)
+        // Folders open in the pane the items were opened from, even if the user clicks into the other pane meanwhile.
+        var pane = ActivePane;
+        if (pane.ActiveTab is not { } tab || tab.SelectedItems.ToList() is not { Count: > 0 } selected)
             return;
 
-        if (ActiveTab.SelectedItems.Count == 1 && ActiveTab.SelectedItems[0].IsDirectory)
+        if (selected.Count == 1 && selected[0].IsDirectory)
         {
-            await ActivePane.NavigateActiveOrSpawnIfLockedAsync(ActiveTab.SelectedItems[0].FullPath);
+            await pane.NavigateOrSpawnIfLockedAsync(tab, selected[0].FullPath);
             return;
         }
 
-        foreach (var entry in ActiveTab.SelectedItems)
+        foreach (var entry in selected)
         {
             if (entry.IsDirectory)
             {
-                await ActivePane.NewTabAsync(entry.FullPath);
+                await pane.OpenInNewTabAsync(entry.FullPath);
             }
             else
             {
@@ -1441,23 +1473,26 @@ public partial class MainViewModel : ObservableObject, IDisposable
     [RelayCommand]
     public async Task OpenContainingFolderAsync()
     {
-        if (ActiveTab?.SelectedItem is not { } item)
+        // The pane and tab it was asked in: the check below can take seconds on an offline share.
+        var pane = ActivePane;
+        if (pane.ActiveTab is not { SelectedItem: { } item } tab)
             return;
 
         string? parent = Path.GetDirectoryName(item.FullPath);
-        if (parent is not null && await PathProbe.DirectoryExistsAsync(parent))
+        if (parent is null || !await PathProbe.DirectoryExistsAsync(parent))
+            return;
+
+        if (tab.IsClosed)
         {
-            if (ActiveTab.IsSearchTab)
-            {
-                await ActivePane.NewTabAsync(parent);
-                if (ActivePane.ActiveTab is not null)
-                    await ActivePane.ActiveTab.RefreshAsync(preserveSelection: false, explicitSelectPath: item.FullPath);
-            }
-            else
-            {
-                await ActiveTab.NavigateAsync(parent, recordHistory: true, selectPathAfterLoad: item.FullPath);
-            }
+            // Closed while the folder was checked: nothing opens, as for a typed path, and the status line says why.
+            StatusMessage = $"Not opened: {parent}. The tab it was asked from was closed.";
+            return;
         }
+
+        if (tab.IsSearchTab)
+            await pane.OpenInNewTabAsync(parent, selectPathAfterLoad: item.FullPath); // one load, the item selected
+        else
+            await tab.NavigateAsync(parent, recordHistory: true, selectPathAfterLoad: item.FullPath);
     }
 
     [RelayCommand]
@@ -1486,7 +1521,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     [RelayCommand]
     public async Task CreateNewFolderAsync()
     {
-        if (ActiveTab is null || ActiveTab.IsSearchTab || string.IsNullOrWhiteSpace(ActiveTab.CurrentPath))
+        if (ActiveTab is not { IsSearchTab: false } tab || string.IsNullOrWhiteSpace(tab.CurrentPath))
             return;
 
         string? input = _dialogService.PromptTextInput(
@@ -1497,21 +1532,31 @@ public partial class MainViewModel : ObservableObject, IDisposable
         if (input is null)
             return;
 
-        var (success, createdPath, error) = await _fileOperationService.CreateFolderAsync(ActiveTab.CurrentPath, input.Trim());
+        string folder = tab.CurrentPath; // what that tab shows when OK is pressed
+        var (success, createdPath, error) = await _fileOperationService.CreateFolderAsync(folder, input.Trim());
         if (!success)
         {
             _dialogService.ShowError("Create Folder Failed", error ?? "Unknown error.");
             return;
         }
 
-        await ActiveTab.RefreshAsync(preserveSelection: false, explicitSelectPath: createdPath);
+        await SelectCreatedItemAsync(tab, folder, createdPath);
         StatusMessage = $"Created folder '{input.Trim()}'.";
     }
+
+    /// <summary>
+    /// Selects a new item in the tab it was made in (not whichever tab is active once it exists), if that tab still
+    /// shows the folder. Other tabs on the folder get it from their watcher and keep their own selection.
+    /// </summary>
+    private static Task SelectCreatedItemAsync(BrowserTabViewModel tab, string folder, string? createdPath) =>
+        !tab.IsClosed && PathValidator.PathsEqual(tab.CurrentPath, folder)
+            ? tab.RefreshAsync(preserveSelection: false, explicitSelectPath: createdPath)
+            : Task.CompletedTask;
 
     [RelayCommand]
     public async Task CreateNewFileAsync()
     {
-        if (ActiveTab is null || ActiveTab.IsSearchTab || string.IsNullOrWhiteSpace(ActiveTab.CurrentPath))
+        if (ActiveTab is not { IsSearchTab: false } tab || string.IsNullOrWhiteSpace(tab.CurrentPath))
             return;
 
         const string defaultName = "New Document.txt";
@@ -1526,21 +1571,23 @@ public partial class MainViewModel : ObservableObject, IDisposable
         if (input is null)
             return;
 
-        var (success, createdPath, error) = await _fileOperationService.CreateTextFileAsync(ActiveTab.CurrentPath, input.Trim());
+        string folder = tab.CurrentPath; // what that tab shows when OK is pressed
+        var (success, createdPath, error) = await _fileOperationService.CreateTextFileAsync(folder, input.Trim());
         if (!success)
         {
             _dialogService.ShowError("Create File Failed", error ?? "Unknown error.");
             return;
         }
 
-        await ActiveTab.RefreshAsync(preserveSelection: false, explicitSelectPath: createdPath);
+        await SelectCreatedItemAsync(tab, folder, createdPath);
         StatusMessage = $"Created file '{input.Trim()}'.";
     }
 
     [RelayCommand]
     public async Task RenameSelectedAsync()
     {
-        if (ActiveTab?.SelectedItem is not { } target)
+        // The tab F2 was pressed in selects the renamed item, even if another tab is active once the rename is done.
+        if (ActiveTab is not { SelectedItem: { } target } renamingTab)
             return;
 
         int selectLen = target.IsDirectory
@@ -1568,9 +1615,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
             return;
         }
 
-        _metadataService.MovePaths([(oldPath, newPath)]);
+        MoveItemMetadata([(oldPath, newPath)]);
         AfterFolderRenames(released, target.IsDirectory ? [(oldPath, newPath)] : []);
-        var renamingTab = ActiveTab;
         await RefreshTabsShowingAsync(
             [PathValidator.GetParentDirectoryPath(newPath)],
             select: tab => ReferenceEquals(tab, renamingTab) ? [newPath] : null);
@@ -1584,6 +1630,13 @@ public partial class MainViewModel : ObservableObject, IDisposable
         if (ActiveTab is null)
             return;
 
+        // The dialog plans against the names on disk, which an undo that is still running is changing.
+        if (UndoLastBatchRenameCommand.IsRunning)
+        {
+            StatusMessage = UndoStillRunningMessage;
+            return;
+        }
+
         var items = ActiveTab.SelectedItems.Count > 0 ? ActiveTab.SelectedItems.ToList() : ActiveTab.DisplayedItems.ToList();
         var targets = items.Select(i => new RenameSource(i.FullPath, i.IsDirectory)).ToList();
 
@@ -1594,20 +1647,22 @@ public partial class MainViewModel : ObservableObject, IDisposable
         }
 
         var released = ReleaseWatchersInside(items.Where(i => i.IsDirectory).Select(i => i.FullPath));
-        int? count = _dialogService.ShowBatchRenameDialog(_batchRenameService, targets);
+        IReadOnlyList<RenamePair> renamed = _dialogService.ShowBatchRenameDialog(_batchRenameService, targets) ?? [];
         CanUndoBatchRename = _batchRenameService.CanUndo;
         UndoLastBatchRenameCommand.NotifyCanExecuteChanged();
 
-        var renamed = count > 0 ? _batchRenameService.LastRenamed : [];
         await AfterBatchRenameAsync(released, renamed);
-        if (count > 0)
-            StatusMessage = $"Batch renamed {count.Value:N0} item(s). Press Ctrl+Z to undo.";
+        if (renamed.Count > 0)
+            StatusMessage = $"Batch renamed {renamed.Count:N0} item(s). Press Ctrl+Z to undo.";
     }
+
+    /// <summary>Shown when Ctrl+Z or Batch Rename is used while an undo is still renaming.</summary>
+    public const string UndoStillRunningMessage = "The batch rename undo is still running.";
 
     /// <summary>After a batch rename or its undo: tags and tabs inside renamed folders follow, the folders reload.</summary>
     private async Task AfterBatchRenameAsync(IReadOnlyList<BrowserTabViewModel> released, IReadOnlyList<RenamePair> renamed)
     {
-        _metadataService.MovePaths(renamed.Select(p => (p.PreviousFullPath, p.NewFullPath)));
+        MoveItemMetadata(renamed.Select(p => (p.PreviousFullPath, p.NewFullPath)));
         AfterFolderRenames(released, renamed.Where(p => p.IsDirectory).Select(p => (p.PreviousFullPath, p.NewFullPath)));
         if (renamed.Count > 0)
             await RefreshTabsShowingAsync(AffectedTabs.ParentFolders(renamed.Select(p => p.NewFullPath)));
@@ -1620,18 +1675,22 @@ public partial class MainViewModel : ObservableObject, IDisposable
     {
         var renamedFolders = _batchRenameService.PeekUndo()?.Where(p => p.IsDirectory).Select(p => p.NewFullPath) ?? [];
         var released = ReleaseWatchersInside(renamedFolders);
-        var (ok, restoredCount, err) = await _batchRenameService.UndoLastBatchRenameWrapperAsync();
+        // A big batch takes a while: say so, so nobody presses Ctrl+Z again thinking nothing happened.
+        StatusMessage = "Undoing the last batch rename...";
+        var result = await _batchRenameService.UndoLastBatchRenameWrapperAsync();
         CanUndoBatchRename = _batchRenameService.CanUndo;
         UndoLastBatchRenameCommand.NotifyCanExecuteChanged();
 
-        await AfterBatchRenameAsync(released, ok ? _batchRenameService.LastRenamed : []);
-        if (!ok)
+        // This undo's own renames: never another run's.
+        await AfterBatchRenameAsync(released, result.Success ? result.Renamed : []);
+        if (!result.Success)
         {
-            _dialogService.ShowError("Undo Batch Rename", err ?? "Unable to undo batch rename.");
+            StatusMessage = "The last batch rename was not undone.";
+            _dialogService.ShowError("Undo Batch Rename", result.ErrorMessage ?? "Unable to undo batch rename.");
             return;
         }
 
-        StatusMessage = $"Undid batch rename ({restoredCount:N0} item(s) restored).";
+        StatusMessage = $"Undid batch rename ({result.Count:N0} item(s) restored).";
     }
 
     [RelayCommand]
@@ -1981,15 +2040,54 @@ public partial class MainViewModel : ObservableObject, IDisposable
         StatusMessage = normalizedHex is null ? "Cleared color tag." : "Applied color tag.";
     }
 
+    /// <summary>
+    /// Saves the note box to the item it was typed for (not to whatever is selected by now). "Saved" only when the file
+    /// holds it: a write that failed (also on the focus loss of this very click) is tried again here.
+    /// </summary>
     [RelayCommand]
     public void SaveSelectedItemNote()
     {
-        if (ActiveTab?.SelectedItem is not { } item)
+        if (NoteBox.ItemPath is not { } path)
             return;
 
-        item.Note = string.IsNullOrWhiteSpace(SelectedItemNote) ? null : SelectedItemNote.Trim();
-        _metadataService.SetNote(item.FullPath, item.Note);
-        StatusMessage = $"Saved note for '{item.Name}'.";
+        if (NoteBox.Save() is { } saved)
+            AfterNoteSaved(saved);
+        else
+            StatusMessage = $"Saved note for '{Path.GetFileName(path)}'.";
+    }
+
+    /// <summary>Saves text typed in the note box to its item, if there is any (the box lost the focus, the app exits).</summary>
+    public void CommitNote() => AfterNoteSaved(NoteBox.Commit());
+
+    private void ShowNoteFor(FileEntryItem? item) => AfterNoteSaved(NoteBox.ShowFor(item?.FullPath));
+
+    private void AfterNoteSaved(SavedNote? saved)
+    {
+        if (saved is not { } s)
+            return;
+
+        // Listed items show their note (a tooltip, the tag filter); keep them in step with the store.
+        foreach (var tab in GetAllOpenTabs())
+        {
+            foreach (var item in tab.GetAllLoadedItems())
+            {
+                if (string.Equals(item.FullPath, s.ItemPath, StringComparison.OrdinalIgnoreCase))
+                    item.Note = s.Note;
+            }
+        }
+
+        string name = Path.GetFileName(s.ItemPath) is { Length: > 0 } n ? n : s.ItemPath;
+        StatusMessage = s.Written
+            ? $"Saved note for '{name}'."
+            : $"Could not write the note for '{name}' to disk (see the log). It is kept until Orbit closes.";
+    }
+
+    /// <summary>Renamed or moved items take their tags and notes along, and the note box follows its item.</summary>
+    private void MoveItemMetadata(IEnumerable<(string From, string To)> moves)
+    {
+        var list = moves.ToList();
+        _metadataService.MovePaths(list);
+        NoteBox.FollowMoves(list);
     }
 
     // ─── Path Copy Helpers ─────────────────────────────────────────────────────
@@ -2066,7 +2164,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         _settingsService.Save();
 
         if (ShowPreviewPanel && ActiveTab is not null)
-            _ = RefreshPreviewAsync(ActiveTab.SelectedItem);
+            QueuePreviewRefresh();
     }
 
     [RelayCommand]
@@ -2164,15 +2262,17 @@ public partial class MainViewModel : ObservableObject, IDisposable
             return;
         }
 
-        bool modified = _dialogService.ShowDuplicateFinderDialog(
+        // The dialog stays open until its deletes are done, so this is what it really removed: the folders that
+        // lost files reload, wherever the dialog scanned.
+        var removed = _dialogService.ShowDuplicateFinderDialog(
             _duplicateFinderService,
             _fileOperationService,
             targetFolder,
             _settingsService.Current.ShowHiddenFiles);
 
-        if (modified)
+        if (removed.Count > 0)
         {
-            await RefreshTabsShowingAsync([targetFolder], removedTrees: [targetFolder]);
+            await RefreshTabsShowingAsync(AffectedTabs.ParentFolders(removed));
             StatusMessage = "Refreshed tabs after duplicate cleanup.";
         }
     }
@@ -2180,6 +2280,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     [RelayCommand]
     public async Task OpenFolderSizeAnalyzerAsync()
     {
+        var pane = ActivePane; // a folder opened from the analyzer goes to the pane it was started in
         string? targetFolder = await ResolveTargetFolderForToolAsync();
         if (targetFolder is null)
         {
@@ -2190,7 +2291,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         string? requestedTabPath = _dialogService.ShowFolderSizeDialog(_folderSizeAnalyzerService, targetFolder);
         if (!string.IsNullOrWhiteSpace(requestedTabPath))
         {
-            await ActivePane.NewTabAsync(requestedTabPath);
+            await pane.OpenInNewTabAsync(requestedTabPath);
             StatusMessage = $"Opened '{requestedTabPath}' in new tab.";
         }
     }
@@ -2286,6 +2387,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
     public void SaveSessionAndSettings(double width, double height, double left, double top, bool isMaximized, double sidebarWidth, double previewWidth)
     {
+        CommitNote(); // a note being typed is saved to its item on exit
         AppSettings s = _settingsService.Current;
         if (!isMaximized)
         {
@@ -2365,6 +2467,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     public async Task RefreshAllTabsAsync()
     {
         _thumbnailService.ClearCache();
+        _previewKey = null;
         await Task.WhenAll(GetAllOpenTabs().Select(tab => tab.RefreshAsync(preserveSelection: true)));
     }
 
@@ -2380,6 +2483,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
     {
         // A replacement can have the same size and timestamp as the previous file.
         _thumbnailService.ClearCache();
+        if (_previewKey is { } previewed && PreviewedFileTouched(previewed.Path, changedFolders, removedTrees))
+            _previewKey = null; // decoded again; an operation elsewhere leaves the preview and its zoom alone
         var tabs = GetAllOpenTabs()
             .Where(t => !t.IsSearchTab && AffectedTabs.ShouldReload(t.CurrentPath, t.IsLoading, changedFolders, removedTrees))
             .ToList();
@@ -2392,7 +2497,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     private Task AfterTransferJobAsync(FileOperationJob job)
     {
         if (job.IsMove && job.MovedItems is { Count: > 0 } moved)
-            _metadataService.MovePaths(moved);
+            MoveItemMetadata(moved);
 
         // Like Explorer: what a copy, move or drop just made ends up selected in the folder it landed in.
         var created = job.CreatedPaths.ToList();
@@ -2405,14 +2510,22 @@ public partial class MainViewModel : ObservableObject, IDisposable
             select: tab => PathValidator.PathsEqual(tab.CurrentPath, job.DestinationDirectory) ? created : null);
     }
 
-    /// <summary>Tabs showing a folder that was renamed or moved, or a folder inside it, go to its new place.</summary>
-    private void FollowRenamedFolder(string oldPath, string newPath)
+    /// <summary>
+    /// Tabs showing a folder that was renamed or moved, or a folder inside it, go to its new place; an open heading into
+    /// it goes on there. A tab opening a folder elsewhere is not pulled back (see <see cref="BrowserTabViewModel.FollowMovedFolderAsync"/>).
+    /// </summary>
+    private void FollowRenamedFolder(string oldPath, string newPath) => FollowRenamedFolders([(oldPath, newPath)]);
+
+    /// <summary>
+    /// <see cref="FollowRenamedFolder"/> for folders renamed at once (a batch rename and its undo): each tab gets them
+    /// all in one call, so a batch that shifts names along or swaps two sends a tab to its own folder's new name.
+    /// </summary>
+    private void FollowRenamedFolders(IReadOnlyCollection<(string From, string To)> moves)
     {
-        foreach (var tab in TabsInside(oldPath))
-        {
-            string relative = Path.GetRelativePath(oldPath, tab.CurrentPath);
-            _ = tab.NavigateAsync(relative == "." ? newPath : Path.Combine(newPath, relative), recordHistory: false);
-        }
+        if (moves.Count == 0)
+            return;
+        foreach (var tab in GetAllOpenTabs().ToList())
+            _ = tab.FollowMovedFoldersAsync(moves);
     }
 
     /// <summary>
@@ -2428,20 +2541,17 @@ public partial class MainViewModel : ObservableObject, IDisposable
     }
 
     /// <summary>
-    /// Tabs inside a folder that was renamed follow it; the other released tabs (the rename failed or was cancelled)
-    /// reload, which watches their folder again.
+    /// Tabs inside a folder that was renamed follow it, and an open heading into one goes on to its new place, even when
+    /// no tab showed it (nothing was released); the other released tabs (the rename failed or was cancelled) reload,
+    /// which watches their folder again.
     /// </summary>
     private void AfterFolderRenames(IReadOnlyList<BrowserTabViewModel> released, IEnumerable<(string From, string To)> renamedFolders)
     {
-        if (released.Count == 0)
-            return;
-
-        var followed = new HashSet<BrowserTabViewModel>();
-        foreach (var (from, to) in renamedFolders)
-        {
-            followed.UnionWith(TabsInside(from));
-            FollowRenamedFolder(from, to);
-        }
+        // All of a batch's renames happened at once: the tabs inside them are taken before any tab follows, and every tab
+        // follows them in one step (one by one, a tab in 01 of 01->02, 02->03 went on to 03).
+        var moves = renamedFolders.ToList();
+        var followed = moves.SelectMany(m => TabsInside(m.From)).ToHashSet();
+        FollowRenamedFolders(moves);
 
         foreach (var tab in released)
         {
@@ -2464,26 +2574,61 @@ public partial class MainViewModel : ObservableObject, IDisposable
             yield return t;
     }
 
+    /// <summary>An operation changed the folder the previewed file is in, or moved it away.</summary>
+    private static bool PreviewedFileTouched(string path, IReadOnlyCollection<string?> changedFolders, IReadOnlyCollection<string>? removedTrees)
+    {
+        string? parent = PathValidator.GetParentDirectoryPath(path);
+        return changedFolders.Any(f => f is not null && (PathValidator.PathsEqual(f, parent) || PathValidator.PathsEqual(f, path)))
+            || removedTrees?.Any(t => PathValidator.IsSameOrSubPath(t, path)) == true;
+    }
+
+    /// <summary>
+    /// One action reports the selection more than once in one dispatcher operation: the tab and the list both report
+    /// a click, a tab switch swaps the rows, and a selection may be cleared and put back on the new items of a reload.
+    /// The preview and the note box follow the selection as it stands once that operation is done. Normal priority runs
+    /// ahead of input and rendering, so a click still previews at once.
+    /// </summary>
+    private void QueuePreviewRefresh()
+    {
+        if (Application.Current?.Dispatcher is not { } dispatcher)
+        {
+            _ = RefreshPreviewAsync(ActiveTab?.SelectedItem);
+            return;
+        }
+
+        if (_previewQueued)
+            return;
+        _previewQueued = true;
+        dispatcher.BeginInvoke(() =>
+        {
+            _previewQueued = false;
+            if (!_disposed)
+                _ = RefreshPreviewAsync(ActiveTab?.SelectedItem);
+        }, DispatcherPriority.Normal);
+    }
+
     private async Task RefreshPreviewAsync(FileEntryItem? selected)
     {
-        // A click is reported by the tab and by the list: the second request for the item already loading is the same
-        // request, not the selection moving on.
-        if (selected is not null && ShowPreviewPanel && _previewCts is not null && ReferenceEquals(selected, _previewLoadingItem))
-            return;
-
-        // Clear (not just dispose) the previous source: leaving a disposed instance in the field made the
-        // next selection and MainViewModel.Dispose() throw ObjectDisposedException.
-        CancellationHelper.CancelAndClear(ref _previewCts);
-
-        SelectedItemNote = selected is not null
-            ? (_metadataService.GetMetadata(selected.FullPath)?.Note ?? string.Empty)
-            : string.Empty;
+        ShowNoteFor(selected); // text typed for the item left is saved to that item first
 
         if (!ShowPreviewPanel || selected is null)
         {
+            // Clear (not just dispose) the previous source: leaving a disposed instance in the field made the
+            // next selection and MainViewModel.Dispose() throw ObjectDisposedException.
+            CancellationHelper.CancelAndClear(ref _previewCts);
+            _previewKey = null;
             CurrentPreview = new FilePreviewData { Kind = PreviewKind.None };
             return;
         }
+
+        // The same, unchanged file: a reload's new item for it, or the second report of one click (the tab and the
+        // list both report it). Its preview and zoom stay. Checked before the timing below: a reload in the background
+        // is not the selection moving.
+        if (_previewKey is { } shown && PathValidator.PathsEqual(shown.Path, selected.FullPath) &&
+            shown.Size == selected.SizeBytes && shown.Modified == selected.ModifiedTime)
+            return;
+
+        CancellationHelper.CancelAndClear(ref _previewCts);
 
         // A single click previews at once; a selection that is still moving waits until it stops.
         long now = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -2492,7 +2637,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         _lastPreviewRequest = now;
 
         var cts = CancellationHelper.Replace(ref _previewCts);
-        _previewLoadingItem = selected;
+        _previewKey = (selected.FullPath, selected.SizeBytes, selected.ModifiedTime);
 
         try
         {
@@ -2504,6 +2649,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 IsFitToPanel = true;
                 ImageZoom = 1.0;
                 CurrentPreview = data;
+                if (data.RetryOnReload)
+                    _previewKey = null; // locked, missing, unreadable or no picture: the next reload tries again
             }
         }
         catch (OperationCanceledException)
@@ -2513,12 +2660,14 @@ public partial class MainViewModel : ObservableObject, IDisposable
         {
             _logger.Error("Preview", "Preview failed to load.", ex, new { path = selected.FullPath });
             if (!cts.IsCancellationRequested)
+            {
+                _previewKey = null;
                 CurrentPreview = new FilePreviewData { Kind = PreviewKind.None };
+            }
         }
         finally
         {
-            if (CancellationHelper.Release(ref _previewCts, cts))
-                _previewLoadingItem = null;
+            CancellationHelper.Release(ref _previewCts, cts);
         }
     }
 
@@ -2676,7 +2825,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         CancellationHelper.CancelAndClear(ref _operationCts);
         foreach (var search in _searches.ToList())
             search.Stop();
-        CancellationHelper.CancelAndClear(ref _thumbnailsCts);
+        _thumbnails.Dispose();
 
         LeftPane.Dispose();
         RightPane.Dispose();

@@ -191,6 +191,59 @@ public sealed class RenameAndPreviewSpeedTests : IDisposable
         File.Delete(jpg);
     }
 
+    // An image another program holds open (an antivirus scan, a sync client) gives no picture, and the fallback was a
+    // plain Binary preview: kept for the unchanged file, it stayed up after the lock was gone until the user reselected.
+    // A preview that fell back says so and is tried again by the next reload; a real binary file is not.
+    [Fact]
+    public async Task Preview_OfAFileThatCouldNotBeRead_IsMarkedToBeTriedAgain()
+    {
+        string png = Path.Combine(_tempRoot, "locked.png");
+        var pixels = new byte[32 * 16 * 4];
+        for (int i = 0; i < pixels.Length; i++)
+            pixels[i] = (byte)(i % 4 == 3 ? 255 : i * 7 % 251);
+        using (var fs = File.Create(png))
+        {
+            var encoder = new PngBitmapEncoder();
+            encoder.Frames.Add(BitmapFrame.Create(BitmapSource.Create(32, 16, 96, 96, PixelFormats.Bgra32, null, pixels, 32 * 4)));
+            encoder.Save(fs);
+        }
+        string dll = Path.Combine(_tempRoot, "plugin.dll");
+        File.WriteAllBytes(dll, [(byte)'M', (byte)'Z', 0, 0, 1, 2, 3]);
+        var service = new PreviewService(new ShellIntegrationService());
+
+        FilePreviewData locked;
+        using (new FileStream(png, FileMode.Open, FileAccess.Read, FileShare.None))
+            locked = await service.LoadPreviewAsync(Entry(png), CancellationToken.None);
+        FilePreviewData free = await service.LoadPreviewAsync(Entry(png), CancellationToken.None);
+        FilePreviewData binary = await service.LoadPreviewAsync(Entry(dll), CancellationToken.None);
+
+        Assert.Equal(PreviewKind.Binary, locked.Kind); // not an Error: the fallback said nothing about the lock
+        Assert.True(locked.IsFallback);
+        Assert.True(locked.RetryOnReload);
+        Assert.Equal(PreviewKind.Image, free.Kind);
+        Assert.False(free.RetryOnReload);
+        Assert.Equal(PreviewKind.Binary, binary.Kind);
+        Assert.False(binary.RetryOnReload);
+        Assert.True(new FilePreviewData { Kind = PreviewKind.Error }.RetryOnReload);
+
+        static FileEntryItem Entry(string path)
+        {
+            var fi = new FileInfo(path);
+            return new FileEntryItem
+            {
+                Name = fi.Name,
+                FullPath = fi.FullName,
+                Extension = fi.Extension,
+                SizeBytes = fi.Length,
+                FormattedSize = "-",
+                TypeDescription = "-",
+                AttributesSummary = "-",
+                ModifiedTime = fi.LastWriteTime,
+                CreatedTime = fi.CreationTime
+            };
+        }
+    }
+
     public void Dispose()
     {
         try

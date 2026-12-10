@@ -20,8 +20,9 @@
             <ColumnDefinition Width="*" />
         </Grid.ColumnDefinitions>
 
-        <!-- Left Column: Rename Rules -->
-        <Border Grid.Column="0"
+        <!-- Left Column: Rename Rules (off while Apply runs: what is shown is what gets renamed) -->
+        <Border x:Name="RulesPanel"
+                Grid.Column="0"
                 Background="{DynamicResource ElevatedSurfaceBrush}"
                 BorderBrush="{DynamicResource BorderSubtleBrush}"
                 BorderThickness="1"
@@ -173,7 +174,7 @@
             <DockPanel Grid.Row="2" Margin="0,14,0,0">
                 <TextBlock x:Name="ErrorBannerText" Foreground="{DynamicResource DangerBrush}" FontSize="12" VerticalAlignment="Center" />
                 <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" HorizontalAlignment="Right">
-                    <Button Content="Cancel" IsCancel="True" Style="{StaticResource SecondaryButtonStyle}" MinWidth="88" Margin="0,0,8,0" />
+                    <Button x:Name="CancelBtn" Content="Cancel" IsCancel="True" Style="{StaticResource SecondaryButtonStyle}" MinWidth="88" Margin="0,0,8,0" />
                     <Button x:Name="ApplyBtn" Content="Apply Batch Rename" IsDefault="True" Style="{StaticResource AccentButtonStyle}" MinWidth="150" Click="ApplyBtn_Click" />
                 </StackPanel>
             </DockPanel>

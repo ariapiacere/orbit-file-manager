@@ -1,5 +1,6 @@
 using OrbitFileManager.Services;
 using OrbitFileManager.Services.FileOperations;
+using OrbitFileManager.Utilities;
 using System.Windows;
 using System.IO;
 using System.Windows.Controls;
@@ -19,8 +20,13 @@ public partial class BatchRenameDialog : Window
     private CancellationTokenSource? _previewCts;
     private BatchRenamePlan? _currentPlan;
     private bool _applying;
+    // Set while the plan's names are being changed on disk: the window refuses to close until that is done.
+    private bool _renaming;
+    private bool _closed;
+    private readonly CancellationTokenSource _closedCts = new();
 
-    public int RenamedCount { get; private set; }
+    /// <summary>What Apply renamed, old path to new path (empty until it succeeded).</summary>
+    public IReadOnlyList<RenamePair> Renamed { get; private set; } = [];
 
     public BatchRenameDialog(
         BatchRenameService renameService,
@@ -28,6 +34,7 @@ public partial class BatchRenameDialog : Window
         bool useDarkTitleBar)
     {
         InitializeComponent();
+        PreviewKeyDown += KeyRouting.IgnoreHeldEnter; // a held Enter does not press the default button
         _renameService = renameService;
         _sources = sources;
         _previewTimer = new DispatcherTimer(DispatcherPriority.Background, Dispatcher) { Interval = PreviewDelay };
@@ -40,11 +47,24 @@ public partial class BatchRenameDialog : Window
         SourceInitialized += (_, _) => ThemeService.ApplyWindowTitleBarTheme(this, useDarkTitleBar);
         Loaded += (_, _) =>
         {
-            _folderNames = ReadFolderNamesAsync();
+            _folderNames = ReadFolderNamesAsync(_closedCts.Token);
             _ = RebuildPreviewAsync();
+        };
+        // Esc, Cancel, the close box and Alt+F4 all come here. While names are being checked nothing has changed yet,
+        // so the dialog may close (and nothing is renamed). Once renaming has begun it cannot be stopped cleanly, and
+        // the app must learn what it renamed: the dialog stays until the rename is done. WPF clears a DialogResult
+        // whose close was refused.
+        Closing += (_, e) =>
+        {
+            if (!_renaming)
+                return;
+            e.Cancel = true;
+            PlanSummaryText.Text = "Renaming… this window closes by itself when it is done.";
         };
         Closed += (_, _) =>
         {
+            _closed = true;
+            _closedCts.Cancel();
             _previewTimer.Stop();
             _previewCts?.Cancel();
         };
@@ -66,8 +86,9 @@ public partial class BatchRenameDialog : Window
     }
 
     /// <summary>Lists the folders of the batch once, off the UI thread.</summary>
-    private Task<FolderNames> ReadFolderNamesAsync() =>
-        Task.Run(() => FolderNames.Read(_sources.Select(s => Path.GetDirectoryName(s.FullPath) ?? string.Empty)));
+    private Task<FolderNames> ReadFolderNamesAsync(CancellationToken cancellationToken) =>
+        Task.Run(() => FolderNames.Read(_sources.Select(s => Path.GetDirectoryName(s.FullPath) ?? string.Empty),
+            cancellationToken: cancellationToken), cancellationToken);
 
     private BatchRenameOptions ReadOptions()
     {
@@ -152,37 +173,74 @@ public partial class BatchRenameDialog : Window
             return;
 
         // The shown plan may be a keystroke behind and the folders may have changed since the dialog opened:
-        // read them again and plan the current rules before touching anything.
+        // read them again and plan the current rules before touching anything. The rules are off meanwhile: what
+        // they show is what gets renamed.
         _applying = true;
         _previewTimer.Stop();
         _previewCts?.Cancel();
         ApplyBtn.IsEnabled = false;
+        RulesPanel.IsEnabled = false;
+        ApplyBtn.Content = "Checking…";
         try
         {
             var options = ReadOptions();
-            _folderNames = ReadFolderNamesAsync();
-            var names = await _folderNames;
-            var plan = await Task.Run(() => _renameService.BuildPlan(_sources, options, names));
+            var closed = _closedCts.Token;
+            BatchRenamePlan plan;
+            try
+            {
+                _folderNames = ReadFolderNamesAsync(closed);
+                var names = await _folderNames;
+                plan = await Task.Run(() => _renameService.BuildPlan(_sources, options, names, closed), closed);
+            }
+            catch (OperationCanceledException)
+            {
+                return; // closed while checking: nothing was renamed
+            }
+
+            if (_closed)
+                return; // closed while checking: nothing renamed, and nothing will be
             if (!plan.CanApply)
             {
                 ShowPlan(plan);
                 return;
             }
 
-            var (ok, count, err) = await _renameService.ExecutePlanAsync(plan);
-            if (!ok)
+            // No await between the check above and this line, so no close can slip in between.
+            _renaming = true;
+            CancelBtn.IsEnabled = false;
+            ApplyBtn.Content = "Renaming…";
+            PlanSummaryText.Text = $"Renaming {plan.ChangedCount:N0} item(s)…";
+            BatchRenameResult result;
+            try
             {
-                ErrorBannerText.Text = err ?? "Batch rename failed.";
-                ApplyBtn.IsEnabled = true;
+                result = await _renameService.ExecutePlanAsync(plan);
+            }
+            finally
+            {
+                _renaming = false;
+                CancelBtn.IsEnabled = true;
+            }
+
+            if (_closed)
+                return; // only when Windows ends the session, which closes windows without asking
+            if (!result.Success)
+            {
+                ShowPlan(plan);
+                ErrorBannerText.Text = result.ErrorMessage ?? "Batch rename failed.";
                 return;
             }
 
-            RenamedCount = count;
-            DialogResult = true;
+            Renamed = result.Renamed;
+            DialogResult = true; // the window is still open: closing was refused while renaming
         }
         finally
         {
             _applying = false;
+            if (!_closed)
+            {
+                RulesPanel.IsEnabled = true;
+                ApplyBtn.Content = "Apply Batch Rename";
+            }
         }
     }
 }

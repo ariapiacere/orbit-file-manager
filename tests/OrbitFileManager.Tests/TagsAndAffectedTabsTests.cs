@@ -122,24 +122,24 @@ public sealed class TagsAndAffectedTabsTests : IDisposable
             [Path.Combine(dir, "shot_a"), Path.Combine(dir, "x.txt")],
             new BatchRenameOptions { Prefix = "new_" });
 
-        var (ok, count, error) = await service.ExecutePlanAsync(plan);
-        Assert.True(ok, error);
-        Assert.Equal(2, count);
+        var renamed = await service.ExecutePlanAsync(plan);
+        Assert.True(renamed.Success, renamed.ErrorMessage);
+        Assert.Equal(2, renamed.Count);
         Assert.Equal(
             [(Path.Combine(dir, "shot_a"), Path.Combine(dir, "new_shot_a"), true), (Path.Combine(dir, "x.txt"), Path.Combine(dir, "new_x.txt"), false)],
-            service.LastRenamed.Select(p => (p.PreviousFullPath, p.NewFullPath, p.IsDirectory)).ToList());
-        Assert.Same(service.LastRenamed, service.PeekUndo());
+            renamed.Renamed.Select(p => (p.PreviousFullPath, p.NewFullPath, p.IsDirectory)).ToList());
+        Assert.Same(renamed.Renamed, service.PeekUndo());
 
-        (ok, count, error) = await service.UndoLastBatchAsync();
-        Assert.True(ok, error);
+        var undone = await service.UndoLastBatchAsync();
+        Assert.True(undone.Success, undone.ErrorMessage);
         Assert.Equal(
             [(Path.Combine(dir, "new_shot_a"), Path.Combine(dir, "shot_a")), (Path.Combine(dir, "new_x.txt"), Path.Combine(dir, "x.txt"))],
-            service.LastRenamed.Select(p => (p.PreviousFullPath, p.NewFullPath)).ToList());
+            undone.Renamed.Select(p => (p.PreviousFullPath, p.NewFullPath)).ToList());
         Assert.Null(service.PeekUndo());
 
-        (ok, _, _) = await service.UndoLastBatchAsync(); // nothing left to undo
-        Assert.False(ok);
-        Assert.Empty(service.LastRenamed);
+        var refused = await service.UndoLastBatchAsync(); // nothing left to undo
+        Assert.False(refused.Success);
+        Assert.Empty(refused.Renamed);
     }
 
     [Theory]

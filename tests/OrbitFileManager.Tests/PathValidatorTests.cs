@@ -62,6 +62,43 @@ public sealed class PathValidatorTests : IDisposable
         Assert.False(PathValidator.IsSameOrSubPath(source, @"C:\Workspace\Other"));
     }
 
+    // Where a tab, an open or a history step goes after the folder it is in was renamed or moved: the same place inside,
+    // names kept literally (the old Path.GetRelativePath route dropped a trailing dot).
+    [Fact]
+    public void MovedPath_KeepsThePlaceInsideTheMovedFolderAndItsNamesLiteral()
+    {
+        Assert.Equal(@"D:\proj\scene_v2", PathValidator.MovedPath(@"D:\proj\scene", @"D:\proj\scene", @"D:\proj\scene_v2"));
+        Assert.Equal(@"E:\arch\scene\shots\rep.", PathValidator.MovedPath(@"d:\PROJ\scene\shots\rep.", @"D:\proj", @"E:\arch"));
+        Assert.Equal(@"D:\proj\b\x", PathValidator.MovedPath(@"D:\proj\a\x", @"D:\proj\a\", @"D:\proj\b"));
+
+        Assert.Null(PathValidator.MovedPath(@"D:\proj\scene_old\x", @"D:\proj\scene", @"D:\proj\scene_v2"));
+        Assert.Null(PathValidator.MovedPath(@"D:\proj", @"D:\proj\scene", @"D:\proj\scene_v2"));
+        Assert.Null(PathValidator.MovedPath(null, @"D:\proj\scene", @"D:\proj\scene_v2"));
+        Assert.Null(PathValidator.MovedPath("", @"D:\proj\scene", @"D:\proj\scene_v2"));
+    }
+
+    // Folders renamed at once (a batch rename): every path moves once, by the closest moved folder above it. A batch
+    // that shifts names along or swaps two must not move a path again with the next pair.
+    [Fact]
+    public void MovedPath_SeveralMovesAtOnce_MoveEachPathOnce()
+    {
+        (string, string)[] shift = [(@"D:\p\shot_01", @"D:\p\shot_02"), (@"D:\p\shot_02", @"D:\p\shot_03"), (@"D:\p\shot_03", @"D:\p\shot_04")];
+        Assert.Equal(@"D:\p\shot_02\comp", PathValidator.MovedPath(@"D:\p\shot_01\comp", shift));
+        Assert.Equal(@"D:\p\shot_03", PathValidator.MovedPath(@"d:\P\SHOT_02", shift));
+
+        (string, string)[] swap = [(@"D:\p\a", @"D:\p\b"), (@"D:\p\b", @"D:\p\a")];
+        Assert.Equal(@"D:\p\b\rep.", PathValidator.MovedPath(@"D:\p\a\rep.", swap));
+        Assert.Equal(@"D:\p\a", PathValidator.MovedPath(@"D:\p\b", swap));
+
+        // The order of the pairs does not matter (an undo lists them in its own order).
+        Assert.Equal(@"D:\p\shot_02\comp", PathValidator.MovedPath(@"D:\p\shot_01\comp", Enumerable.Reverse(shift)));
+        Assert.Equal(@"D:\p\b\rep.", PathValidator.MovedPath(@"D:\p\a\rep.", Enumerable.Reverse(swap)));
+
+        Assert.Null(PathValidator.MovedPath(@"D:\p\shot_05", shift));
+        Assert.Null(PathValidator.MovedPath(null, shift));
+        Assert.Null(PathValidator.MovedPath(@"D:\p\shot_01", Array.Empty<(string, string)>()));
+    }
+
     [Fact]
     public void BuildBreadcrumbs_ParsesLocalAndUncPathsCorrectly()
     {

@@ -86,13 +86,65 @@ public partial class BrowserPaneControl : UserControl
     private void OnPaneDataContextChanged(object sender, DependencyPropertyChangedEventArgs e)
     {
         if (_subscribedPane is not null)
+        {
+            _subscribedPane.PropertyChanging -= OnPaneVmPropertyChanging;
             _subscribedPane.PropertyChanged -= OnPaneVmPropertyChanged;
+        }
 
         _subscribedPane = e.NewValue as BrowserPaneViewModel;
         if (_subscribedPane is not null)
+        {
+            _subscribedPane.PropertyChanging += OnPaneVmPropertyChanging;
             _subscribedPane.PropertyChanged += OnPaneVmPropertyChanged;
+        }
 
         RebindActiveTabSubscription(_subscribedPane?.ActiveTab);
+    }
+
+    // ─── Tab switch: the entered tab's own selection and scroll position ───────
+    // All tabs share the same five lists; a switch swaps the rows inside them. Where the user left each tab is kept
+    // here (closed tabs drop out on their own), read while the leaving tab's rows are still on screen.
+
+    private sealed class LeftTabView(string path, int listing, BrowserViewMode mode, double vertical, double horizontal, string? focusedPath, int selectedCount)
+    {
+        public double Vertical => vertical;
+        public double Horizontal => horizontal;
+
+        /// <summary>
+        /// The tab still shows that listing of that folder in that view and its selection did not change while it was
+        /// hidden (a copy that selected what it made wins over the remembered position). A search tab that opened its
+        /// scope folder while hidden keeps the path, but the list is no longer the results: it starts at the top.
+        /// </summary>
+        public bool StillFits(BrowserTabViewModel t) =>
+            t.ListReplacedCount == listing &&
+            t.ViewMode == mode && PathValidator.PathsEqual(t.CurrentPath, path) && t.SelectedCount == selectedCount &&
+            string.Equals(t.SelectedItem?.FullPath, focusedPath, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<BrowserTabViewModel, LeftTabView> _leftTabViews = new();
+    // Keyboard focus was in the list when a tab was left. Kept through a close (A -> none -> B) until a tab is entered.
+    private bool _listHadFocusBeforeSwap;
+    // The tab entered last whose switch has not finished yet: its list still shows the previous tab's offsets.
+    private BrowserTabViewModel? _pendingSwitchTab;
+
+    private void OnPaneVmPropertyChanging(object? sender, PropertyChangingEventArgs e)
+    {
+        // Raised before the field changes, so before any binding swaps the rows: the list still shows the leaving tab.
+        if (e.PropertyName != nameof(BrowserPaneViewModel.ActiveTab) || _subscribedPane?.ActiveTab is not { } leaving)
+            return;
+
+        ListView lv = GetActiveListView();
+        // A rectangle being dragged belongs to the leaving tab's rows; it must not select into the entered tab.
+        if (_marquee is not null || _isMarqueeArmed)
+            FinishMarquee(Mouse.Captured as ListView ?? lv);
+
+        _listHadFocusBeforeSwap |= lv.IsKeyboardFocusWithin;
+        if (!ReferenceEquals(leaving, _pendingSwitchTab) && !string.IsNullOrEmpty(leaving.CurrentPath) &&
+            FindDescendant<ScrollViewer>(lv) is { } sv)
+        {
+            _leftTabViews.AddOrUpdate(leaving, new LeftTabView(leaving.CurrentPath, leaving.ListReplacedCount, leaving.ViewMode,
+                sv.VerticalOffset, sv.HorizontalOffset, leaving.SelectedItem?.FullPath, leaving.SelectedCount));
+        }
     }
 
     private void OnPaneVmPropertyChanged(object? sender, PropertyChangedEventArgs e)
@@ -100,9 +152,87 @@ public partial class BrowserPaneControl : UserControl
         if (e.PropertyName == nameof(BrowserPaneViewModel.ActiveTab))
         {
             RebindActiveTabSubscription(_subscribedPane?.ActiveTab);
-            _keptHorizontalOffset = 0; // another tab starts at the left on purpose
-            ResetScrollToLeftAndTop(resetVertical: true);
+            _keptHorizontalOffset = 0; // another tab starts at the left on purpose (List view: where it was left)
+            EndHorizontalGuard();
+            _pendingSwitchTab = _subscribedPane?.ActiveTab;
+            if (_pendingSwitchTab is { } entered)
+            {
+                // Queued now, so the first layout pass with the entered tab's rows already uses its offsets (one frame
+                // at the leaving tab's offset otherwise, and rows worked out there). Does not depend on whether the
+                // bindings have swapped the rows yet: scroll commands run in the next layout pass.
+                QueueEnteredTabOffsets(entered);
+                // Loaded runs after that layout and before any queued user input.
+                Dispatcher.BeginInvoke(() => FinishTabSwitch(entered), System.Windows.Threading.DispatcherPriority.Loaded);
+            }
         }
+    }
+
+    private void QueueEnteredTabOffsets(BrowserTabViewModel tab)
+    {
+        ListView active = GetActiveListView();
+        LeftTabView? left = _leftTabViews.TryGetValue(tab, out var memo) && memo.StillFits(tab) ? memo : null;
+        foreach (ListView lv in EnumerateFileListViews())
+        {
+            if (FindDescendant<ScrollViewer>(lv) is not { } sv)
+                continue;
+
+            if (ReferenceEquals(lv, active) && left is not null)
+            {
+                sv.ScrollToVerticalOffset(left.Vertical);
+                if (ReferenceEquals(lv, CompactListView))
+                    sv.ScrollToHorizontalOffset(left.Horizontal); // List scrolls sideways through the folder
+                else
+                    sv.ScrollToLeftEnd();
+            }
+            else
+            {
+                // First visit, another folder, the selection changed while hidden, or a hidden view: start clean.
+                sv.ScrollToTop();
+                sv.ScrollToLeftEnd();
+            }
+        }
+    }
+
+    /// <summary>
+    /// Shows the entered tab's own selection: the restored offset is kept when the tab is as it was left; otherwise the
+    /// selection is brought into view. Keyboard focus follows into the list now showing if it was in the list before.
+    /// </summary>
+    private void FinishTabSwitch(BrowserTabViewModel tab)
+    {
+        if (!ReferenceEquals(PaneVm?.ActiveTab, tab))
+            return; // switched again; that switch finishes
+        if (ReferenceEquals(_pendingSwitchTab, tab))
+            _pendingSwitchTab = null;
+
+        // Work queued for the leaving tab may have moved the Details rows sideways meanwhile.
+        _keptHorizontalOffset = 0;
+        EndHorizontalGuard();
+
+        ListView lv = GetActiveListView();
+        bool restored = _leftTabViews.TryGetValue(tab, out var left) && left.StillFits(tab);
+        // Applies the offsets queued at the switch, so rows, the scroll into view and focus are worked out where the
+        // list will show.
+        lv.UpdateLayout();
+        _lastSynced = null; // the list was reset to the top unless restored: show the selection again
+        SyncSelectionIntoActiveList(viewModeChanged: false, scrollIntoView: !restored);
+
+        if (_listHadFocusBeforeSwap && (!lv.IsKeyboardFocusWithin || ReferenceEquals(Keyboard.FocusedElement, lv)))
+            FocusSelectedRow(lv, tab, mayScroll: !restored);
+        _listHadFocusBeforeSwap = false;
+    }
+
+    /// <summary>
+    /// Focuses the tab's focused row if it is wholly on screen, else the list itself (a row scrolled away from is not
+    /// brought back: the remembered position wins). A row that exists just outside the visible part counts as scrolled
+    /// away from, since focusing it would scroll. With <paramref name="mayScroll"/> the selection is being brought into
+    /// view anyway, so any existing row takes focus.
+    /// </summary>
+    private static void FocusSelectedRow(ListView lv, BrowserTabViewModel tab, bool mayScroll)
+    {
+        if (ListSelectionRules.RowToFocus(lv, tab.SelectedItem, mayScroll) is { } row)
+            row.Focus();
+        else
+            lv.Focus();
     }
 
     private void RebindActiveTabSubscription(BrowserTabViewModel? newTab)
@@ -114,18 +244,25 @@ public partial class BrowserPaneControl : UserControl
         {
             _subscribedTab.FolderNavigated -= OnTabFolderNavigated;
             _subscribedTab.PropertyChanged -= OnActiveTabPropertyChanged;
+            _subscribedTab.DisplayedItems.CollectionChanged -= OnActiveTabRowsChanged;
         }
 
         _subscribedTab = newTab;
+        _offsetBeforeRowsReplaced = null;
         if (_subscribedTab is not null)
         {
             _subscribedTab.FolderNavigated += OnTabFolderNavigated;
             _subscribedTab.PropertyChanged += OnActiveTabPropertyChanged;
+            _subscribedTab.DisplayedItems.CollectionChanged += OnActiveTabRowsChanged;
         }
     }
 
     private void OnTabFolderNavigated(bool hasExplicitSelection)
     {
+        // Another listing is not a reload: its selection is brought into view even when it has the same path as the one
+        // shown before (a search tab whose open failed still lists the results; Open Containing Folder on one of them).
+        _lastSynced = null;
+        _offsetBeforeRowsReplaced = null;
         _keptHorizontalOffset = 0; // a different folder starts at the left on purpose
         ResetScrollToLeftAndTop(resetVertical: !hasExplicitSelection);
     }
@@ -184,9 +321,32 @@ public partial class BrowserPaneControl : UserControl
         if (e.PropertyName is nameof(BrowserTabViewModel.ViewMode) or nameof(BrowserTabViewModel.SelectedItem))
         {
             bool viewModeChanged = e.PropertyName == nameof(BrowserTabViewModel.ViewMode);
-            Dispatcher.BeginInvoke(
-                () => SyncSelectionIntoActiveList(viewModeChanged),
-                System.Windows.Threading.DispatcherPriority.Loaded);
+            var changedTab = sender as BrowserTabViewModel;
+            Dispatcher.BeginInvoke(() =>
+            {
+                // Another tab was entered meanwhile: its switch syncs it.
+                if (ReferenceEquals(PaneVm?.ActiveTab, changedTab))
+                    SyncSelectionIntoActiveList(viewModeChanged);
+            }, System.Windows.Threading.DispatcherPriority.Loaded);
+        }
+    }
+
+    // The selection the list was last synced to, or the user last made in it: a reload that brings the same items back
+    // (new instances) keeps the list where the user has it instead of dragging it back to the selection. Cleared at a tab
+    // switch and when another listing replaces the list (FolderNavigated).
+    private (BrowserTabViewModel Tab, ListView List, string? Primary, int Count)? _lastSynced;
+
+    // Where the list was scrolled when its rows were last replaced. Replacing them moves the Details list on its own
+    // (scrolled to the end, it lands near the last folder), so "leave the list where it is" has to put it back.
+    private (BrowserTabViewModel Tab, ListView List, double Vertical)? _offsetBeforeRowsReplaced;
+
+    private void OnActiveTabRowsChanged(object? sender, System.Collections.Specialized.NotifyCollectionChangedEventArgs e)
+    {
+        // Raised before the list lays the new rows out, so the offset is still the one the user sees.
+        if (e.Action == System.Collections.Specialized.NotifyCollectionChangedAction.Reset && _subscribedTab is { } tab &&
+            ReferenceEquals(PaneVm?.ActiveTab, tab) && GetActiveListView() is { } lv && FindDescendant<ScrollViewer>(lv) is { } sv)
+        {
+            _offsetBeforeRowsReplaced = (tab, lv, sv.VerticalOffset);
         }
     }
 
@@ -194,7 +354,8 @@ public partial class BrowserPaneControl : UserControl
     /// Makes the visible list highlight exactly the tab's selection. Without this the list showed a stale or empty
     /// highlight after a view switch or refresh while Delete/Copy acted on the tab's real (invisible) selection.
     /// </summary>
-    private void SyncSelectionIntoActiveList(bool viewModeChanged)
+    /// <param name="scrollIntoView">Bring the selection into view when it changed (not when a remembered position is restored).</param>
+    private void SyncSelectionIntoActiveList(bool viewModeChanged, bool scrollIntoView = true)
     {
         if (PaneVm?.ActiveTab is not { } tab)
             return;
@@ -203,6 +364,13 @@ public partial class BrowserPaneControl : UserControl
         var displayed = new HashSet<FileEntryItem>(tab.DisplayedItems);
         var wanted = tab.SelectedItems.Where(displayed.Contains).ToList();
         var shown = lv.SelectedItems.OfType<FileEntryItem>().ToHashSet();
+
+        string? primary = wanted.Count > 0 ? wanted[0].FullPath : null;
+        bool sameSelection = _lastSynced is { } last && ReferenceEquals(last.Tab, tab) && ReferenceEquals(last.List, lv) &&
+                             last.Count == wanted.Count && string.Equals(last.Primary, primary, StringComparison.OrdinalIgnoreCase);
+        _lastSynced = (tab, lv, primary, wanted.Count);
+        var before = _offsetBeforeRowsReplaced;
+        _offsetBeforeRowsReplaced = null;
 
         if (!shown.SetEquals(wanted))
         {
@@ -216,16 +384,27 @@ public partial class BrowserPaneControl : UserControl
                 _isSyncingSelection = false;
             }
 
-            if (wanted.Count > 0)
+            if (wanted.Count > 0 && scrollIntoView && !sameSelection)
                 ScrollIntoViewVertically(lv, wanted[0]);
+            else if (wanted.Count > 0 && sameSelection && before is { } b && ReferenceEquals(b.Tab, tab) && ReferenceEquals(b.List, lv) &&
+                     FindDescendant<ScrollViewer>(lv) is { } sv && Math.Abs(sv.VerticalOffset - b.Vertical) > 0.5)
+                sv.ScrollToVerticalOffset(b.Vertical); // a reload brought the same items back: stay where the user was
         }
+
+        // What you see is what you act on: commands use the tab's selection, so it never keeps items the list
+        // cannot show. The order is kept, so the focused item stays first.
+        if (wanted.Count != tab.SelectedItems.Count)
+            tab.UpdateSelection(wanted);
 
         if (viewModeChanged && ReferenceEquals(lv, DetailsListView))
         {
             // Coming back to Details could leave the rows scrolled to the far right (Name column hidden).
             _keptHorizontalOffset = 0;
-            Dispatcher.BeginInvoke(() => FindDescendant<ScrollViewer>(DetailsListView)?.ScrollToLeftEnd(),
-                System.Windows.Threading.DispatcherPriority.ContextIdle);
+            Dispatcher.BeginInvoke(() =>
+            {
+                if (ReferenceEquals(PaneVm?.ActiveTab, tab))
+                    FindDescendant<ScrollViewer>(DetailsListView)?.ScrollToLeftEnd();
+            }, System.Windows.Threading.DispatcherPriority.ContextIdle);
         }
     }
 
@@ -280,9 +459,11 @@ public partial class BrowserPaneControl : UserControl
         if (sv is null)
             return;
 
+        BrowserTabViewModel? tab = PaneVm?.ActiveTab;
         void Restore()
         {
-            if (Math.Abs(sv.HorizontalOffset - keepX) > 0.5)
+            // keepX belongs to this tab; another tab entered meanwhile starts at the left (see FinishTabSwitch).
+            if (ReferenceEquals(PaneVm?.ActiveTab, tab) && Math.Abs(sv.HorizontalOffset - keepX) > 0.5)
                 sv.ScrollToHorizontalOffset(keepX);
         }
 
@@ -319,10 +500,18 @@ public partial class BrowserPaneControl : UserControl
             }
         }
 
+        // A tab entered meanwhile keeps the position it was left at (see FinishTabSwitch).
+        BrowserTabViewModel? tab = PaneVm?.ActiveTab;
         Apply();
-        Dispatcher.BeginInvoke(Apply, System.Windows.Threading.DispatcherPriority.Loaded);
         Dispatcher.BeginInvoke(() =>
         {
+            if (ReferenceEquals(PaneVm?.ActiveTab, tab))
+                Apply();
+        }, System.Windows.Threading.DispatcherPriority.Loaded);
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (!ReferenceEquals(PaneVm?.ActiveTab, tab))
+                return;
             foreach (ListView lv in EnumerateFileListViews())
             {
                 if (ResetsLeft(lv) && FindDescendant<ScrollViewer>(lv) is { } sv)
@@ -533,6 +722,24 @@ public partial class BrowserPaneControl : UserControl
             _ => DetailsListView
         };
     }
+
+    /// <summary>True for one of this pane's file lists or anything inside one (a row, a cell).</summary>
+    public bool ContainsFileListElement(object? element) =>
+        element is Visual visual && FindAncestor<ListView>(visual) is { } lv && EnumerateFileListViews().Contains(lv);
+
+    /// <summary>
+    /// Makes this pane the one keys and commands act on, as a click in it does (nothing when it already is). For
+    /// keyboard focus moving into its file list and for a menu opened in it with the keyboard.
+    /// </summary>
+    public void MakeActivePane()
+    {
+        if (PaneVm is { } pane && MainVm is { } main && !ReferenceEquals(main.ActivePane, pane))
+            pane.Activate();
+    }
+
+    // Shift+F10 or the menu key in this pane's list while the other pane is active: the menu's items act on the active
+    // pane, so the pane it opens in becomes the active one first. (A right-click has activated it already.)
+    private void PaneRoot_ContextMenuOpening(object sender, ContextMenuEventArgs e) => MakeActivePane();
 
     public void SelectAllItems()
     {
@@ -881,7 +1088,11 @@ public partial class BrowserPaneControl : UserControl
 
     private void FileListView_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (_isSyncingSelection || sender is not ListView lv || PaneVm?.ActiveTab is null || lv.Visibility != Visibility.Visible)
+        // Rows that left the list (a tab switch swapped in another tab's rows, a view switch, a reload, a delete) are not
+        // the user deselecting. Read as one, the swap of a tab switch wiped the entered tab's selection. A rule on the
+        // event, not a flag: it holds whatever order the pane's listeners run in.
+        if (_isSyncingSelection || sender is not ListView lv || PaneVm?.ActiveTab is null || lv.Visibility != Visibility.Visible ||
+            ListSelectionRules.RowsLeftTheList(e, lv))
             return;
 
         var selected = new List<FileEntryItem>(lv.SelectedItems.Count);
@@ -892,9 +1103,18 @@ public partial class BrowserPaneControl : UserControl
         }
 
         PaneVm.ActiveTab.UpdateSelection(selected);
+        RememberShownSelection(PaneVm.ActiveTab, lv, selected);
         if (PaneVm.IsActivePane)
             MainVm?.NotifyActiveSelectionChanged();
     }
+
+    /// <summary>
+    /// The list itself shows <paramref name="items"/> (the user selected them there), so they count as synced; nothing
+    /// scrolls. A Ctrl-click, Shift-click, Ctrl+A or rectangle that keeps the focused item first changes no SelectedItem,
+    /// so no sync runs: with the old count kept, the next reload of the same items scrolled back to the focused one.
+    /// </summary>
+    private void RememberShownSelection(BrowserTabViewModel tab, ListView lv, IReadOnlyList<FileEntryItem> items) =>
+        _lastSynced = (tab, lv, items.Count > 0 ? items[0].FullPath : null, items.Count);
 
     private void FileListView_MouseDoubleClick(object sender, MouseButtonEventArgs e)
     {
@@ -1060,6 +1280,7 @@ public partial class BrowserPaneControl : UserControl
         }
 
         tab.UpdateSelection(items);
+        RememberShownSelection(tab, lv, items);
     }
 
     private void FileListView_PreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e)

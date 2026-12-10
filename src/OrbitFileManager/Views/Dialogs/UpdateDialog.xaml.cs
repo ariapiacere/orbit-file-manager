@@ -16,6 +16,7 @@ public partial class UpdateDialog : Window
     public UpdateDialog(UpdateService updateService, UpdateInfo update, bool useDarkTitleBar)
     {
         InitializeComponent();
+        PreviewKeyDown += KeyRouting.IgnoreHeldEnter; // a held Enter does not press the default button
         _updateService = updateService;
         _update = update;
 

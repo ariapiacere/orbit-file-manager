@@ -155,6 +155,8 @@ public static class Program
             await AddProfile();
         else if (Mode == "viewswitch")
             await ViewSwitchTest();
+        else if (Mode == "tabselect")
+            await TabSelectTest();
         else if (Mode == "perfscan")
             await PerfScan();
         else if (Mode == "tiles")
@@ -163,6 +165,10 @@ public static class Program
             await ListKeysTest();
         else if (Mode == "smallfixes")
             await SmallFixesTest();
+        else if (Mode == "keyscope")
+            await KeyScopeTest();
+        else if (Mode == "reloadkeep")
+            await ReloadKeepTest();
         else if (Mode == "offline")
             await OfflineTest();
         else if (Mode == "movefallback")
@@ -173,10 +179,16 @@ public static class Program
             await ClosePromptTest();
         else if (Mode == "targetrefresh")
             await TargetRefreshTest();
+        else if (Mode == "thumbjobs")
+            await ThumbJobsTest();
+        else if (Mode == "targetcapture")
+            await TargetCaptureTest();
         else if (Mode == "renamewatched")
             await RenameWatchedTest();
         else if (Mode == "tagfollow")
             await TagFollowTest();
+        else if (Mode == "dialogbusy")
+            await DialogBusyTest();
         else if (Mode == "copyperf")
             await CopyPerfTest();
         else if (Mode == "search")
@@ -291,6 +303,35 @@ public static class Program
         await Settle();
         Check(tab.SelectedCount == 3, $"3 selected in Details (tab says {tab.SelectedCount})");
 
+        // A switch that does not reload (List shares Details' icons): the list that is hidden now loses its rows, which
+        // must not read as the user deselecting them (it held only because that list was already collapsed).
+        var compact = (ListView)LeftPane.FindName("CompactListView");
+        tab.ViewMode = BrowserViewMode.List;
+        await Settle();
+        Check(tab.SelectedCount == 3 && SelectionShown(compact, tab), $"List without a reload keeps the 3 (tab {tab.SelectedCount}, list {compact.SelectedItems.Count})");
+        tab.ViewMode = BrowserViewMode.Details;
+        await Settle();
+        Check(tab.SelectedCount == 3 && SelectionShown(details, tab), $"back to Details without a reload keeps the 3 (tab {tab.SelectedCount}, list {details.SelectedItems.Count})");
+
+        // A click made while a view switch reloads the folder (other icon size) is kept when the listing lands. In the
+        // same synchronous block, so the load cannot land first: the Large list already has the rows and shows.
+        var clicked = tab.DisplayedItems[40];
+        tab.ViewMode = BrowserViewMode.LargeIcons;
+        bool reloading = tab.IsLoading;
+        large.SelectedItems.Clear();
+        large.SelectedItems.Add(clicked);
+        Check(reloading && tab.SelectedCount == 1 && ReferenceEquals(tab.SelectedItem, clicked), $"setup: a click during the icon-size reload reached the tab (loading {reloading}, tab {tab.SelectedCount})");
+        await WaitTabLoaded();
+        Check(tab.SelectedCount == 1 && tab.SelectedItem?.Name == clicked.Name && SelectionShown(large, tab),
+            $"the click made while the switch reloaded is kept ({string.Join(",", tab.SelectedItems.Select(i => i.Name))}; list {large.SelectedItems.Count})");
+        tab.ViewMode = BrowserViewMode.Details;
+        await WaitTabLoaded();
+        details.SelectedItems.Clear();
+        foreach (var it in tab.DisplayedItems.Skip(30).Take(3)) details.SelectedItems.Add(it);
+        pick = tab.DisplayedItems.Skip(30).Take(3).ToList();
+        await Settle();
+        Check(tab.SelectedCount == 3, $"3 selected in Details again (tab says {tab.SelectedCount})");
+
         tab.ViewMode = BrowserViewMode.LargeIcons;
         await WaitTabLoaded();
         var largeSel = large.SelectedItems.OfType<OrbitFileManager.Models.FileEntryItem>().Select(i => i.Name).OrderBy(n => n).ToList();
@@ -334,6 +375,408 @@ public static class Program
         ShotFull(Win, "viewswitch-details");
         await tab.NavigateAsync(Path.GetTempPath());
         await WaitTabLoaded();
+    }
+
+    // ── 1.3.6: what you see is what you act on. A tab switch shows the tab's own selection and scroll position ──
+    /// <summary>The list highlights exactly the tab's selection (the same item instances).</summary>
+    static bool SelectionShown(ListView lv, BrowserTabViewModel tab) =>
+        lv.SelectedItems.OfType<FileEntryItem>().ToHashSet().SetEquals(tab.SelectedItems);
+
+    /// <summary>The item's row (Details) or tile exists and lies inside the visible part of the list.</summary>
+    static bool RowInView(ListView lv, object? item)
+    {
+        if (item is null || lv.ItemContainerGenerator.ContainerFromItem(item) is not ListViewItem c || !c.IsVisible) return false;
+        if (FindDescendant<VirtualizingWrapPanel>(lv) is not null) return TileInView(lv, item);
+        if (FindDescendant<DetailsRowsPanel>(lv) is not { } rows) return false;
+        Rect b = c.TransformToAncestor(rows).TransformBounds(new Rect(c.RenderSize));
+        return b.Top >= -1 && b.Bottom <= rows.ActualHeight + 1;
+    }
+
+    static string Names(BrowserTabViewModel tab) => string.Join(",", tab.SelectedItems.Select(i => i.Name));
+
+    static async Task TabSelectTest()
+    {
+        if (Vm.IsDualPane) await Vm.ToggleDualPaneAsync();
+        Vm.ActivatePane(Vm.LeftPane);
+        while (Vm.LeftPane.Tabs.Count > 1) Vm.LeftPane.CloseTab(Vm.LeftPane.Tabs[^1]);
+        await Settle(300);
+        string root = Path.Combine(Path.GetTempPath(), "orbit_tabselect");
+        try { Directory.Delete(root, true); } catch { }
+        string x = Path.Combine(root, "X"), y = Path.Combine(root, "Y"), src = Path.Combine(root, "src");
+        foreach (string d in new[] { x, y, src }) Directory.CreateDirectory(d);
+        for (int i = 0; i < 400; i++) File.WriteAllBytes(Path.Combine(x, $"file_{i:D4}.txt"), []);
+        for (int i = 0; i < 300; i++) File.WriteAllBytes(Path.Combine(y, $"file_{i:D4}.txt"), []);
+        File.WriteAllText(Path.Combine(src, "p.txt"), "p");
+        File.WriteAllText(Path.Combine(src, "q.txt"), "q");
+        int errorsBefore = DispatcherErrors;
+        try
+        {
+            var details = (ListView)LeftPane.FindName("DetailsListView");
+            var compact = (ListView)LeftPane.FindName("CompactListView");
+            var thumbs = (ListView)LeftPane.FindName("ThumbnailsListView");
+            var sv = FindDescendant<ScrollViewer>(details)!;
+
+            // 1. Details in both tabs: entering a tab shows its own selection where the user left it.
+            var a = Vm.LeftPane.ActiveTab!;
+            a.ViewMode = BrowserViewMode.Details;
+            await a.NavigateAsync(x);
+            await WaitTabLoaded();
+            details.SelectedItems.Clear();
+            details.SelectedItems.Add(Item(a, "file_0300.txt"));
+            await Settle();
+            sv.ScrollToVerticalOffset(250);
+            await Settle();
+            double aOffset = sv.VerticalOffset;
+            Check(aOffset > 100 && a.SelectedItem?.Name == "file_0300.txt", $"setup: tab A selects file_0300 and is scrolled to {aOffset:0}");
+
+            await Vm.LeftPane.NewTabAsync(y);
+            var b = Vm.LeftPane.ActiveTab!;
+            b.ViewMode = BrowserViewMode.Details;
+            await WaitTabLoaded();
+            details.SelectedItems.Clear();
+            details.SelectedItems.Add(Item(b, "file_0005.txt"));
+            await Settle();
+            Check(b.SelectedItem?.Name == "file_0005.txt" && SelectionShown(details, b), $"setup: tab B selects file_0005 ({Names(b)})");
+
+            Vm.PreviousTab();
+            await Settle();
+            Check(ReferenceEquals(Vm.ActiveTab, a) && a.SelectedCount == 1 && a.SelectedItem?.Name == "file_0300.txt",
+                $"entering A keeps A's selection ({a.SelectedCount}: {Names(a)})");
+            Check(SelectionShown(details, a) && details.SelectedItems.Count == 1, $"and the list highlights it ({details.SelectedItems.Count} highlighted)");
+            Check(Math.Abs(sv.VerticalOffset - aOffset) < 1, $"and A is scrolled where it was left ({sv.VerticalOffset:0}, left at {aOffset:0})");
+            Check(b.SelectedCount == 1, $"leaving B did not change B ({Names(b)})");
+
+            Vm.NextTab();
+            await Settle();
+            Check(ReferenceEquals(Vm.ActiveTab, b) && b.SelectedItem?.Name == "file_0005.txt" && SelectionShown(details, b) && details.SelectedItems.Count == 1,
+                $"entering B again highlights B's file_0005 (tab {Names(b)}, list {details.SelectedItems.Count})");
+
+            // Work queued for the tab being left (its selection changed just before the switch) must not run against the
+            // tab entered: it scrolled A to A's selection instead of where A was left.
+            b.UpdateSelection([Item(b, "file_0100.txt")!]);
+            Vm.PreviousTab();
+            await Settle();
+            Check(ReferenceEquals(Vm.ActiveTab, a) && SelectionShown(details, a) && Math.Abs(sv.VerticalOffset - aOffset) < 1,
+                $"a sync queued for the tab left does not move the tab entered (offset {sv.VerticalOffset:0}, left at {aOffset:0})");
+            Vm.NextTab();
+            await Settle();
+
+            // 2. Different views: the scroll position comes back per tab and keyboard focus follows into the list now showing.
+            b.ViewMode = BrowserViewMode.Thumbnails;
+            await WaitTabLoaded();
+            thumbs.SelectedItems.Clear();
+            thumbs.SelectedItems.Add(Item(b, "file_0200.txt"));
+            await Settle();
+            var tsv = FindDescendant<ScrollViewer>(thumbs)!;
+            tsv.ScrollToVerticalOffset(1000);
+            await Settle();
+            double bOffset = tsv.VerticalOffset;
+            Win.Activate();
+            thumbs.Focus();
+            await Settle(200);
+            Check(bOffset > 500 && thumbs.IsKeyboardFocusWithin && b.SelectedItem?.Name == "file_0200.txt",
+                $"setup: B in Thumbnails selects file_0200, scrolled to {bOffset:0}, focus in the list {thumbs.IsKeyboardFocusWithin}");
+
+            Vm.PreviousTab();
+            await Settle();
+            Check(a.SelectedItem?.Name == "file_0300.txt" && SelectionShown(details, a) && Math.Abs(sv.VerticalOffset - aOffset) < 1,
+                $"Thumbnails -> Details: A's selection and position ({Names(a)}, offset {sv.VerticalOffset:0})");
+            Check(details.IsKeyboardFocusWithin, $"keyboard focus moved into the Details list ({Keyboard.FocusedElement?.GetType().Name})");
+
+            Vm.NextTab();
+            await Settle();
+            Check(b.SelectedItem?.Name == "file_0200.txt" && SelectionShown(thumbs, b) && thumbs.SelectedItems.Count == 1,
+                $"Details -> Thumbnails: B's tile is highlighted ({Names(b)}, list {thumbs.SelectedItems.Count})");
+            Check(Math.Abs(tsv.VerticalOffset - bOffset) < 1, $"and B is scrolled where it was left ({tsv.VerticalOffset:0}, left at {bOffset:0})");
+            Check(thumbs.IsKeyboardFocusWithin, $"and keyboard focus is in the Thumbnails list ({Keyboard.FocusedElement?.GetType().Name})");
+
+            // 2b. The focus that follows into the list does not scroll it: a focused tile one wheel notch above the visible
+            // part still exists (the panel keeps a line beyond it), and focusing it would bring it back into view.
+            double line = FindDescendant<VirtualizingWrapPanel>(thumbs)!.ItemBounds(0).Height;
+            tsv.ScrollToVerticalOffset(line * 3);
+            await Settle();
+            var topTile = thumbs.Items.OfType<FileEntryItem>().First(i => RowInView(thumbs, i));
+            thumbs.SelectedItems.Clear();
+            thumbs.SelectedItems.Add(topTile);
+            await Settle();
+            Win.Activate();
+            (thumbs.ItemContainerGenerator.ContainerFromItem(topTile) as ListViewItem)?.Focus();
+            await Settle(200);
+            tsv.ScrollToVerticalOffset(tsv.VerticalOffset + line);
+            await Settle();
+            double nudged = tsv.VerticalOffset;
+            Check(ReferenceEquals(b.SelectedItem, topTile) && !RowInView(thumbs, topTile) &&
+                  thumbs.ItemContainerGenerator.ContainerFromItem(topTile) is ListViewItem { IsKeyboardFocused: true },
+                $"setup: B's focused tile {topTile.Name} is one line above the visible part and still exists (offset {nudged:0})");
+            Vm.PreviousTab();
+            await Settle();
+            Vm.NextTab();
+            await Settle();
+            Check(Math.Abs(tsv.VerticalOffset - nudged) < 1 && thumbs.IsKeyboardFocusWithin && SelectionShown(thumbs, b),
+                $"entering B again keeps it where it was left, focus in the list ({tsv.VerticalOffset:0}, left at {nudged:0}; {Keyboard.FocusedElement?.GetType().Name})");
+
+            // A focused tile on screen gets the focus back, and nothing moves.
+            tsv.ScrollToVerticalOffset(nudged - line);
+            await Settle();
+            double onScreen = tsv.VerticalOffset;
+            (thumbs.ItemContainerGenerator.ContainerFromItem(topTile) as ListViewItem)?.Focus();
+            await Settle(200);
+            Vm.PreviousTab();
+            await Settle();
+            Vm.NextTab();
+            await Settle();
+            Check(Keyboard.FocusedElement is ListViewItem { DataContext: FileEntryItem focusedTile } && ReferenceEquals(focusedTile, topTile) &&
+                  Math.Abs(tsv.VerticalOffset - onScreen) < 1,
+                $"a focused tile on screen gets keyboard focus back ({((Keyboard.FocusedElement as FrameworkElement)?.DataContext as FileEntryItem)?.Name}, offset {tsv.VerticalOffset:0}, left at {onScreen:0})");
+
+            // 3. Closing the active tab (Ctrl+W) goes through "no tab" before the next one (the tab strip clears its
+            // selection first): focus still follows. The closed tab is in List view with a row focused, so the "no tab"
+            // step looks at another list, which never had focus.
+            await Vm.LeftPane.NewTabAsync(x);
+            var c = Vm.LeftPane.ActiveTab!;
+            c.ViewMode = BrowserViewMode.List;
+            await WaitTabLoaded();
+            compact.SelectedItems.Clear();
+            compact.SelectedItems.Add(Item(c, "file_0000.txt"));
+            await Settle(200);
+            Win.Activate();
+            (compact.ItemContainerGenerator.ContainerFromItem(c.SelectedItem!) as ListViewItem)?.Focus();
+            await Settle(200);
+            Check(Keyboard.FocusedElement is ListViewItem && compact.IsKeyboardFocusWithin, $"setup: focus on a row of the third tab's list ({Keyboard.FocusedElement?.GetType().Name})");
+            Vm.CloseTab();
+            await Settle();
+            Check(ReferenceEquals(Vm.ActiveTab, b) && SelectionShown(thumbs, b) && thumbs.SelectedItems.Count == 1,
+                $"after closing the active tab, B shows its selection ({Names(b)})");
+            Check(thumbs.IsKeyboardFocusWithin, $"and keyboard focus is in its list ({Keyboard.FocusedElement?.GetType().Name})");
+
+            // 4. A copy into the folder of a background tab selects what it made; entering the tab shows those items.
+            Vm.PreviousTab();
+            await Settle();
+            Check(ReferenceEquals(Vm.ActiveTab, a), "setup: A is active during the copy");
+            var job = await RunJob([Path.Combine(src, "p.txt"), Path.Combine(src, "q.txt")], y, move: false);
+            await WaitFor(() => !b.IsLoading && b.SelectedCount == 2);
+            // The folder watcher's reload of Y (the copy changed it) lands while B is still hidden; landing after the
+            // switch, it would sync the list itself and hide what the switch does.
+            await Settle(1500);
+            await WaitFor(() => !b.IsLoading);
+            Check(job.Status == JobStatus.Completed && SameSet(b.SelectedItems.Select(i => i.Name), ["p.txt", "q.txt"]),
+                $"the background tab selected the copied items ({job.Status}; {Names(b)})");
+            Vm.NextTab();
+            await Settle();
+            Check(SelectionShown(thumbs, b) && thumbs.SelectedItems.Count == 2, $"entering it highlights them ({thumbs.SelectedItems.Count})");
+            Check(RowInView(thumbs, b.SelectedItem), $"and scrolls them into view (the selection changed while hidden; offset {tsv.VerticalOffset:0})");
+
+            // 5. A restored session: the hidden tab's saved selection shows when it is entered.
+            var session = Vm.BuildCurrentSessionState();
+            session.LeftPane = new PaneSessionState
+            {
+                ActiveTabIndex = 0,
+                Tabs =
+                [
+                    new TabSessionState { Path = y, ViewMode = BrowserViewMode.Details },
+                    new TabSessionState { Path = x, ViewMode = BrowserViewMode.Details, SelectedPath = Path.Combine(x, "file_0350.txt") }
+                ]
+            };
+            await Vm.ApplySessionStateAsync(session);
+            await WaitFor(() => Vm.LeftPane.Tabs.Count == 2 && Vm.LeftPane.Tabs.All(t => !t.IsLoading));
+            await Settle();
+            var restored = Vm.LeftPane.Tabs[1];
+            Check(restored.SelectedItem?.Name == "file_0350.txt", $"setup: the restored hidden tab holds its saved selection ({Names(restored)})");
+            Vm.NextTab();
+            await Settle();
+            Check(ReferenceEquals(Vm.ActiveTab, restored) && SelectionShown(details, restored) && details.SelectedItems.Count == 1,
+                $"entering the restored tab highlights file_0350 ({details.SelectedItems.Count} highlighted)");
+            Check(RowInView(details, restored.SelectedItem), $"and it is scrolled into view (offset {sv.VerticalOffset:0})");
+
+            // 6. Clicks made while a reload lists the folder are kept. Same synchronous block: the load cannot land first.
+            var t = restored;
+            details.SelectedItems.Clear();
+            details.SelectedItems.Add(Item(t, "file_0010.txt"));
+            await Settle();
+            Task reload = t.RefreshAsync();
+            details.SelectedItems.Clear();
+            details.SelectedItems.Add(Item(t, "file_0020.txt"));
+            var clickedInstance = t.SelectedItem;
+            Check(t.IsLoading && clickedInstance?.Name == "file_0020.txt", $"setup: the click during the reload reached the tab ({Names(t)})");
+            await reload;
+            await Settle();
+            Check(t.SelectedCount == 1 && t.SelectedItem?.Name == "file_0020.txt" && !ReferenceEquals(t.SelectedItem, clickedInstance),
+                $"the reload keeps the click made while it listed ({Names(t)})");
+            Check(SelectionShown(details, t) && details.SelectedItems.Count == 1, $"and the list highlights the new row ({details.SelectedItems.Count})");
+
+            details.SelectedItems.Clear();
+            details.SelectedItems.Add(Item(t, "file_0010.txt"));
+            await Settle();
+            reload = t.RefreshAsync();
+            details.SelectedItems.Clear();
+            Check(t.IsLoading && t.SelectedCount == 0, "setup: a click on empty space during the reload reached the tab");
+            await reload;
+            await Settle();
+            Check(t.SelectedCount == 0 && details.SelectedItems.Count == 0, $"a selection cleared while the reload listed stays cleared ({Names(t)})");
+
+            // 7. A reload that keeps the same selection leaves the list where it is; a changed selection is shown.
+            details.SelectedItems.Clear();
+            details.SelectedItems.Add(Item(t, "file_0300.txt"));
+            await Settle();
+            // At the bottom: replacing the rows by itself moves a Details list scrolled to its end, which must not show either.
+            sv.ScrollToBottom();
+            await Settle();
+            double userOffset = sv.VerticalOffset;
+            Check(userOffset > 320 && !RowInView(details, t.SelectedItem), $"setup: file_0300 selected, list scrolled to the end ({userOffset:0})");
+            await t.RefreshAsync();
+            await Settle();
+            Check(t.SelectedItem?.Name == "file_0300.txt" && SelectionShown(details, t) && Math.Abs(sv.VerticalOffset - userOffset) < 1,
+                $"a reload with the same selection leaves the list where it was (offset {sv.VerticalOffset:0}, was {userOffset:0})");
+            await t.RefreshAsync(preserveSelection: false, explicitSelectPath: Path.Combine(x, "file_0350.txt"));
+            await Settle();
+            Check(t.SelectedItem?.Name == "file_0350.txt" && RowInView(details, t.SelectedItem),
+                $"a reload that selects another item scrolls to it (offset {sv.VerticalOffset:0})");
+
+            // 7b. The same after the user widened the selection around the focused item (Ctrl-click, a rectangle, Ctrl+A).
+            // The focused item stays first, so no SelectedItem change syncs the list: the reload used to compare against
+            // the count synced before and scrolled back to the focused item once.
+            async Task SameSelectionReloadStays(string how, Action widen, int expectedCount)
+            {
+                string focused = t.SelectedItem!.Name;
+                widen();
+                await Settle();
+                sv.ScrollToVerticalOffset(100);
+                await Settle();
+                double offset = sv.VerticalOffset;
+                Check(t.SelectedCount == expectedCount && t.SelectedItem?.Name == focused && SelectionShown(details, t) && !RowInView(details, t.SelectedItem),
+                    $"setup: {how} selects {t.SelectedCount} with {focused} first, list scrolled away to {offset:0}");
+                await t.RefreshAsync();
+                await Settle();
+                Check(t.SelectedCount == expectedCount && t.SelectedItem?.Name == focused && SelectionShown(details, t) &&
+                      Math.Abs(sv.VerticalOffset - offset) < 1,
+                    $"after {how}, a reload with the same selection leaves the list where it was (offset {sv.VerticalOffset:0}, was {offset:0})");
+            }
+
+            await SameSelectionReloadStays("a Ctrl-click", () =>
+            {
+                details.SelectedItems.Add(Item(t, "file_0351.txt"));
+                details.SelectedItems.Add(Item(t, "file_0352.txt"));
+            }, 3);
+            var applyMarquee = typeof(BrowserPaneControl).GetMethod("ApplyMarqueeSelection",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+            await SameSelectionReloadStays("a selection rectangle", () => applyMarquee.Invoke(LeftPane,
+                [details, new List<FileEntryItem> { Item(t, "file_0350.txt")!, Item(t, "file_0351.txt")!, Item(t, "file_0352.txt")!, Item(t, "file_0353.txt")! }]), 4);
+            await SameSelectionReloadStays("Ctrl+A", () => LeftPane.SelectAllItems(), 400);
+            details.SelectedItems.Clear();
+            details.SelectedItems.Add(Item(t, "file_0350.txt"));
+            await Settle();
+
+            // 8. List view: its sideways position is remembered per tab.
+            t.ViewMode = BrowserViewMode.List;
+            await Settle();
+            var lsv = FindDescendant<ScrollViewer>(compact)!;
+            lsv.ScrollToHorizontalOffset(660);
+            await Settle();
+            double listOffset = lsv.HorizontalOffset;
+            Vm.PreviousTab();
+            await Settle();
+            Vm.NextTab();
+            await Settle();
+            Check(listOffset > 100 && Math.Abs(lsv.HorizontalOffset - listOffset) < 1 && SelectionShown(compact, t),
+                $"List view comes back at its sideways position ({lsv.HorizontalOffset:0}, left at {listOffset:0})");
+            t.ViewMode = BrowserViewMode.Details;
+            await Settle();
+
+            // 9. A search tab opening its scope folder keeps the path. When that open lands while the tab is hidden, the
+            // folder starts at the top, not at the results' scroll position (the position remembered for the tab matched
+            // its path, selection and view).
+            var s = Vm.LeftPane.CreateTabInstance();
+            s.ViewMode = BrowserViewMode.Details;
+            s.InitializeAsSearchTab("tabselect", x);
+            Vm.LeftPane.Tabs.Add(s);
+            Vm.LeftPane.ActiveTab = s;
+            var found = Directory.GetFiles(y).Select(f => new FileEntryItem
+            {
+                Name = Path.GetFileName(f), FullPath = f, Extension = ".txt", TypeDescription = "Text Document",
+                AttributesSummary = string.Empty, FormattedSize = "0 bytes", SizeBytes = 0
+            }).ToList();
+            s.AppendSearchResults(found);
+            await Settle();
+            sv.ScrollToVerticalOffset(100);
+            await Settle();
+            double resultsOffset = sv.VerticalOffset;
+            Check(ReferenceEquals(Vm.ActiveTab, s) && s.IsSearchTab && s.DisplayedItems.Count == found.Count && found.Count >= 300 &&
+                  s.SelectedCount == 0 && resultsOffset > 50,
+                $"setup: a search tab rooted at X lists {s.DisplayedItems.Count} results, none selected, scrolled to {resultsOffset:0}");
+            Task<bool> scopeOpen = s.NavigateAsync(x, addressEditAtRequest: null);
+            Vm.PreviousTab(); // the folder is listed on another thread: the listing cannot land before the tab is left
+            Check(s.IsLoading && !ReferenceEquals(Vm.ActiveTab, s), "setup: the search tab is left while its scope folder is listed");
+            bool scopeOpened = await scopeOpen;
+            await Settle();
+            Check(scopeOpened && !s.IsSearchTab && PathsEq(s.CurrentPath, x) && s.DisplayedItems.Count == 400 && s.SelectedCount == 0,
+                $"setup: the scope folder landed while the tab was hidden ({s.CurrentPath}, {s.DisplayedItems.Count} rows, {s.SelectedCount} selected)");
+            Vm.NextTab();
+            await Settle();
+            Check(ReferenceEquals(Vm.ActiveTab, s) && sv.VerticalOffset < 1,
+                $"entering it shows the folder from the top, not at the results' position (offset {sv.VerticalOffset:0}, results were at {resultsOffset:0})");
+            Vm.LeftPane.CloseTab(s);
+            await Settle();
+
+            // 10. An open from a search tab failed: the tab still lists the results, at its scope folder. Open Containing
+            // Folder on a result in that folder opens it in the same tab and selects the item. That is another listing, not
+            // a reload of the same items: the item is brought into view although the user had that path selected.
+            var f = Vm.LeftPane.CreateTabInstance();
+            f.ViewMode = BrowserViewMode.Details;
+            f.InitializeAsSearchTab("tabselect-failed", x);
+            Vm.LeftPane.Tabs.Add(f);
+            Vm.LeftPane.ActiveTab = f;
+            string inScope = Path.Combine(x, "file_0010.txt");
+            var results = Directory.GetFiles(y).Select(p => new FileEntryItem
+            {
+                Name = Path.GetFileName(p), FullPath = p, Extension = ".txt", TypeDescription = "Text Document",
+                AttributesSummary = string.Empty, FormattedSize = "0 bytes", SizeBytes = 0
+            }).ToList();
+            results.Insert(150, new FileEntryItem
+            {
+                Name = "file_0010.txt", FullPath = inScope, Extension = ".txt", TypeDescription = "Text Document",
+                AttributesSummary = string.Empty, FormattedSize = "0 bytes", SizeBytes = 0
+            });
+            f.AppendSearchResults(results);
+            await Settle();
+            bool goneOpened = await f.NavigateAsync(Path.Combine(root, "gone"), addressEditAtRequest: null);
+            await Settle();
+            Check(!goneOpened && !f.IsSearchTab && f.ShowsSearchResults && PathsEq(f.CurrentPath, x) && f.DisplayedItems.Count == results.Count,
+                $"setup: an open from the search tab failed and it still lists its {f.DisplayedItems.Count} results at {f.CurrentPath}");
+            sv.ScrollToVerticalOffset(140);
+            await Settle();
+            var hit = f.DisplayedItems.First(i => PathsEq(i.FullPath, inScope));
+            details.SelectedItems.Clear();
+            details.SelectedItems.Add(hit);
+            await Settle();
+            double atResults = sv.VerticalOffset;
+            Check(ReferenceEquals(f.SelectedItem, hit) && f.SelectedCount == 1 && RowInView(details, hit) && atResults > 100,
+                $"setup: the result X\\file_0010.txt is selected on screen, results scrolled to {atResults:0}");
+            await Vm.OpenContainingFolderAsync();
+            await WaitFor(() => !f.IsLoading && !f.ShowsSearchResults, 20000);
+            await Settle();
+            Check(ReferenceEquals(Vm.ActiveTab, f) && PathsEq(f.CurrentPath, x) && !f.ShowsSearchResults && f.DisplayedItems.Count == 400 &&
+                  f.SelectedCount == 1 && f.SelectedItem?.Name == "file_0010.txt" && SelectionShown(details, f),
+                $"setup: Open Containing Folder lists X in the same tab with file_0010 selected ({f.CurrentPath}, {f.DisplayedItems.Count} rows, {Names(f)})");
+            Check(RowInView(details, f.SelectedItem),
+                $"and brings it into view, not left at the results' position (offset {sv.VerticalOffset:0}, results were at {atResults:0})");
+            // The listing it opened is reloaded with the same selection: that still leaves the list where the user has it.
+            sv.ScrollToVerticalOffset(200);
+            await Settle();
+            double away = sv.VerticalOffset;
+            await f.RefreshAsync();
+            await Settle();
+            Check(away > 100 && f.SelectedItem?.Name == "file_0010.txt" && SelectionShown(details, f) && Math.Abs(sv.VerticalOffset - away) < 1,
+                $"a reload of that folder with the same selection then leaves the list where it was (offset {sv.VerticalOffset:0}, was {away:0})");
+            Vm.LeftPane.CloseTab(f);
+            await Settle();
+
+            Check(DispatcherErrors == errorsBefore, "no unexpected-error dialog was raised");
+        }
+        finally
+        {
+            foreach (var tab in Vm.LeftPane.Tabs) tab.ViewMode = BrowserViewMode.Details;
+            await ResetPanes(root);
+        }
     }
 
     // ── Tile views on the virtualizing wrap panel ──
@@ -529,6 +972,11 @@ public static class Program
     static bool SameSet(IEnumerable<string> a, IEnumerable<string> b) =>
         new HashSet<string>(a, StringComparer.OrdinalIgnoreCase).SetEquals(b);
 
+    /// <summary>
+    /// Waits for the move of <paramref name="sources"/> and then, for a pasted cut, for Orbit's clipboard update after it
+    /// (ReleaseCutAfterMoveAsync, done when the job leaves <c>_cutPastesRunning</c>). Each clipboard call there can wait
+    /// about 2.5 s for another program that holds the clipboard, so a fixed pause after the move is not enough.
+    /// </summary>
     static async Task<FileOperationJob> WaitMoveFinished(List<string> sources)
     {
         FileOperationJob? job = null;
@@ -539,7 +987,13 @@ public static class Program
             if (job is null) await Task.Delay(25);
         }
         await job!.Finished;
-        await Settle(700);
+        var cutPastesRunning = VmField<List<FileOperationJob>>("_cutPastesRunning");
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (cutPastesRunning.Contains(job) && sw.ElapsedMilliseconds < 20000)
+            await Task.Delay(25);
+        if (cutPastesRunning.Contains(job))
+            Log($"  the clipboard update after the move is still running after {sw.ElapsedMilliseconds} ms");
+        await Settle(200);
         return job;
     }
 
@@ -645,6 +1099,40 @@ public static class Program
             await WaitMoveFinished([y]);
             Check(File.Exists(Path.Combine(dst2, "y.txt")) && File.Exists(Path.Combine(dst2, "x.txt")) && !Clipboard.ContainsFileDropList(),
                 "pasting again moves it and then empties the clipboard");
+
+            // 2b. As 2, but another program (clipboard history, remote-desktop sync) holds the clipboard as the move ends:
+            // Orbit's update after the move waits for it (over 0.7 s here), and the checks wait for that update to end.
+            string src2b = Path.Combine(root, "src2b"), dst2b = Path.Combine(root, "dst2b");
+            Directory.CreateDirectory(src2b); Directory.CreateDirectory(dst2b);
+            File.WriteAllText(Path.Combine(src2b, "x.txt"), "x new");
+            File.WriteAllText(Path.Combine(dst2b, "x.txt"), "x old");
+            File.WriteAllText(Path.Combine(src2b, "y.txt"), "y");
+            string y2b = Path.Combine(src2b, "y.txt");
+            gate = new TaskCompletionSource<ConflictDecision>(TaskCreationOptions.RunContinuationsAsynchronously);
+            asked = 0;
+            queue.ConflictResolver = _ => { asked++; return gate.Task; };
+            await tab.NavigateAsync(src2b); await WaitTabLoaded();
+            tab.UpdateSelection(tab.DisplayedItems.ToList());
+            var cut2b = tab.DisplayedItems.Select(i => i.FullPath).ToList();
+            await Vm.CutSelectedAsync();
+            await tab.NavigateAsync(dst2b); await WaitTabLoaded();
+            Task heldClipboard = Task.CompletedTask;
+            using (new FileStream(y2b, FileMode.Open, FileAccess.Read, FileShare.None))
+            {
+                await Vm.PasteAsync();
+                for (int i = 0; i < 200 && asked == 0; i++) await Task.Delay(25);
+                heldClipboard = await HoldClipboard(1200);
+                Check(asked == 1 && !ClipboardAccess.IsFreeNow(), $"setup: the move waits at the name clash (asked {asked}) and another program now holds the clipboard");
+                gate.SetResult(new ConflictDecision(ConflictResolution.Overwrite, ApplyToAll: false));
+                var job2b = await WaitMoveFinished(cut2b);
+                Log($"move with a locked file and a held clipboard: {job2b.Status}, {job2b.SummaryText}");
+            }
+            var shown2b = VmField<HashSet<string>?>("_activeCutPaths");
+            Check(shown2b is { Count: 1 } && shown2b.Contains(y2b), $"clipboard held as the move ends: once it frees, only the file that did not move is shown as cut ({shown2b?.Count ?? 0})");
+            await heldClipboard;
+            var (left2b, left2bCut) = ReadClipboardFiles();
+            Check(left2bCut && left2b.Count == 1 && PathValidator.PathsEqual(left2b[0], y2b), $"and just that file stays cut on the clipboard ({string.Join(", ", left2b.Select(Path.GetFileName))}, cut {left2bCut})");
+            queue.ConflictResolver = originalResolver;
 
             // 3. Something copied while the move runs is never wiped by it.
             string src3 = Path.Combine(root, "src3"), dst3 = Path.Combine(root, "dst3");
@@ -1290,9 +1778,19 @@ public static class Program
     }
 
     // ── Sideways jump after Rename / New Folder in many situations ──
-    static async Task<bool> AnswerNameDialog(Func<Task> open, string name)
+    /// <summary>The command <see cref="AnswerNameDialog"/> started (set once it awaits for the first time).</summary>
+    static Task? LastDialogCommand;
+
+    /// <param name="afterOk">
+    /// Runs once OK has closed the dialog and the command awaits its file operation, before the command goes on: the
+    /// moment a click in the other pane lands while a slow disk creates or renames the item. It is queued (at Normal
+    /// priority) as the dialog closes, so it is ahead of the operation's continuation, which is queued only when the
+    /// operation, started after it, ends.
+    /// </param>
+    static async Task<bool> AnswerNameDialog(Func<Task> open, string name, Action? afterOk = null)
     {
-        _ = Application.Current.Dispatcher.BeginInvoke(() => { _ = open(); });
+        LastDialogCommand = null;
+        _ = Application.Current.Dispatcher.BeginInvoke(() => { LastDialogCommand = open(); });
         Window? dlg = null;
         for (int i = 0; i < 40 && dlg is null; i++)
         {
@@ -1302,6 +1800,8 @@ public static class Program
         if (dlg is null) return false;
         await Settle(300);
         ((TextBox)dlg.FindName("InputBox")).Text = name;
+        if (afterOk is not null)
+            dlg.Closed += (_, _) => _ = Application.Current.Dispatcher.BeginInvoke(DispatcherPriority.Normal, afterOk);
         var ok = (Button)dlg.FindName("OkButton");
         ((System.Windows.Automation.Provider.IInvokeProvider)new System.Windows.Automation.Peers.ButtonAutomationPeer(ok)
             .GetPattern(System.Windows.Automation.Peers.PatternInterface.Invoke)!).Invoke();
@@ -1555,6 +2055,10 @@ public static class Program
 
     static T VmField<T>(string name) =>
         (T)typeof(MainViewModel).GetField(name, System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(Vm)!;
+
+    /// <summary>Replaces a private MainViewModel service (instance readonly fields can be set this way). Restore it in a finally.</summary>
+    static void SetVmField(string name, object value) =>
+        typeof(MainViewModel).GetField(name, System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.SetValue(Vm, value);
 
     // ── Reproduce: Ctrl+C on a folder in REPRO_LEFT with REPRO_RIGHT in the other pane (read-only use) ──
     static async Task CopyReproTest()
@@ -2292,9 +2796,479 @@ public static class Program
             await RunJob([Path.Combine(src, "move-me.txt")], dst, move: true);
             bool gone = await WaitFor(() => Item(otherTab, "move-me.txt") is null && dstTab.SelectedItem?.Name == "move-me.txt", 5000);
             Check(gone, $"a move updates both the source and the destination tab ({sw.ElapsedMilliseconds} ms, source {srcCount} -> {otherTab.DisplayedItems.Count})");
+
+            await F5ShownFirstChecks(root, other);
         }
         finally
         {
+            await ResetPanes(root);
+        }
+    }
+
+    /// <summary>
+    /// 1.3.6: F5 reloads the tabs on screen first and is done when they are; the other tabs follow. Tabs opened, moved
+    /// or closed while it runs break nothing, and a tab closed meanwhile is not loaded or watched again.
+    /// </summary>
+    static async Task F5ShownFirstChecks(string root, string other)
+    {
+        string vis = Path.Combine(root, "vis"), closing = Path.Combine(root, "closing");
+        Directory.CreateDirectory(vis);
+        Directory.CreateDirectory(closing);
+        File.WriteAllText(Path.Combine(vis, "v.txt"), "v");
+        string big = MakeBigFolder(15000);
+        var pane = Vm.LeftPane;
+        await pane.NewTabAsync(big);
+        var bigTab = pane.ActiveTab!;
+        pane.MoveTab(bigTab, pane.Tabs[0]); // the first tab F5 used to reload, and wait for
+        await pane.NewTabAsync(vis);
+        var visTab = pane.ActiveTab!;
+        await WaitFor(() => !bigTab.IsLoading && !visTab.IsLoading, 30000);
+        await Settle(600);
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        long visStart = -1, bigStart = -1, bigEnd = -1, f5End = -1;
+        void OnLoading(object? s, System.ComponentModel.PropertyChangedEventArgs e)
+        {
+            if (e.PropertyName != nameof(BrowserTabViewModel.IsLoading))
+                return;
+            if (ReferenceEquals(s, visTab) && visTab.IsLoading && visStart < 0) visStart = sw.ElapsedMilliseconds;
+            if (ReferenceEquals(s, bigTab) && bigTab.IsLoading && bigStart < 0) bigStart = sw.ElapsedMilliseconds;
+            if (ReferenceEquals(s, bigTab) && !bigTab.IsLoading && bigStart >= 0 && bigEnd < 0) bigEnd = sw.ElapsedMilliseconds;
+        }
+        visTab.PropertyChanged += OnLoading;
+        bigTab.PropertyChanged += OnLoading;
+        try
+        {
+            visTab.ReleaseWatcher(); // only F5 can show the new file
+            File.WriteAllText(Path.Combine(vis, "f5-new.txt"), "n");
+            int errorsBefore = DispatcherErrors;
+            sw.Restart();
+            Task f5 = Vm.RefreshAsync();
+            _ = f5.ContinueWith(_ => f5End = sw.ElapsedMilliseconds, TaskContinuationOptions.ExecuteSynchronously);
+            bool shown = await WaitFor(() => Item(visTab, "f5-new.txt") is not null, 10000);
+            long rowAt = sw.ElapsedMilliseconds;
+            await WaitFor(() => bigEnd >= 0 && f5.IsCompleted, 60000);
+            Check(visStart >= 0 && bigStart >= 0 && visStart <= bigStart,
+                $"F5 reloads the tab on screen before a hidden tab listed before it (on screen at {visStart} ms, hidden 15,000-file tab at {bigStart} ms)");
+            Check(f5End >= 0 && bigEnd >= 0 && f5End <= bigEnd,
+                $"F5 is done when the tabs on screen are, not after the hidden tab (done at {f5End} ms, hidden tab done at {bigEnd} ms)");
+            Check(shown && rowAt < 1000, $"F5 shows the new file in the tab on screen within a second ({rowAt} ms)");
+            Check(Vm.StatusMessage == "Refreshed workspace." && DispatcherErrors == errorsBefore,
+                $"and reports it (status '{Vm.StatusMessage}', {DispatcherErrors - errorsBefore} unexpected errors)");
+        }
+        finally
+        {
+            visTab.PropertyChanged -= OnLoading;
+            bigTab.PropertyChanged -= OnLoading;
+        }
+
+        // Tabs opened, moved and closed while F5 runs. The closed one is closed before anything awaits, so before the
+        // hidden tabs' turn: it must be skipped, not loaded and watched again.
+        await pane.NewTabAsync(closing);
+        var closingTab = pane.ActiveTab!;
+        pane.ActiveTab = visTab;
+        await Settle(400);
+        bool closed = false, loadedAfterClose = false;
+        int bigLoads = 0;
+        closingTab.PropertyChanged += (_, e) =>
+        {
+            if (closed && e.PropertyName == nameof(BrowserTabViewModel.IsLoading) && closingTab.IsLoading) loadedAfterClose = true;
+        };
+        bigTab.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(BrowserTabViewModel.IsLoading) && bigTab.IsLoading) bigLoads++;
+        };
+        int errors = DispatcherErrors;
+        Exception? thrown = null;
+        Task f5b = Vm.RefreshAsync();
+        pane.CloseTab(closingTab);
+        closed = true;
+        try
+        {
+            await pane.NewTabAsync(other); // a tab opened during F5 ...
+            pane.MoveTab(pane.ActiveTab!, pane.Tabs[0]); // ... and moved
+            pane.ActiveTab = visTab;
+            await f5b;
+        }
+        catch (Exception ex)
+        {
+            thrown = ex;
+        }
+        Check(thrown is null && DispatcherErrors == errors && Vm.StatusMessage == "Refreshed workspace.",
+            $"tabs opened, moved and closed during F5 break nothing ({thrown?.GetType().Name} {thrown?.Message}, status '{Vm.StatusMessage}')");
+        await WaitFor(() => bigLoads > 0 && !bigTab.IsLoading, 20000);
+        await Settle(1500);
+        Check(closingTab.IsClosed && !loadedAfterClose && TabField(closingTab, "_watcherPath") is null,
+            $"a tab closed during F5 is not loaded or watched again (loaded {loadedAfterClose}, watching '{TabField(closingTab, "_watcherPath")}')");
+        Check(bigLoads > 0, $"the tabs not on screen are still reloaded ({bigLoads} reload(s) of the hidden 15,000-file tab)");
+    }
+
+    // ── 1.3.6: one thumbnail job per tab, for the tabs on screen only ──
+
+    /// <summary>
+    /// Holds every thumbnail slot of ThumbnailService while <paramref name="body"/> runs, so no thumbnail is made until it
+    /// is done: what the body does to the jobs decides the result, not how warm the system's thumbnail cache is.
+    /// </summary>
+    static async Task WithThumbnailsPaused(Func<Task> body)
+    {
+        var service = VmField<OrbitFileManager.Services.Thumbnails.ThumbnailService>("_thumbnailService");
+        var gate = (SemaphoreSlim)typeof(OrbitFileManager.Services.Thumbnails.ThumbnailService)
+            .GetField("_concurrencyGate", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(service)!;
+        int slots = OrbitFileManager.Services.Thumbnails.ThumbnailService.MaxParallelThumbnails;
+        await Task.WhenAll(Enumerable.Range(0, slots).Select(_ => gate.WaitAsync()));
+        try
+        {
+            await body();
+        }
+        finally
+        {
+            gate.Release(slots);
+        }
+    }
+
+    static int Thumbs(BrowserTabViewModel tab) => tab.DisplayedItems.Count(i => i.Thumbnail is not null);
+
+    /// <summary>A new tab on <paramref name="dir"/> in Thumbnails view, listed for the big icons.</summary>
+    static async Task<BrowserTabViewModel> OpenThumbnailsTab(BrowserPaneViewModel pane, string dir)
+    {
+        await pane.NewTabAsync(dir);
+        var tab = pane.ActiveTab!;
+        tab.ViewMode = BrowserViewMode.Thumbnails;
+        await Settle(100);
+        await WaitFor(() => !tab.IsLoading, 30000);
+        return tab;
+    }
+
+    static async Task ThumbJobsTest()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "orbit-thumbjobs");
+        try { Directory.Delete(root, true); } catch { }
+        string small = Path.Combine(root, "small");
+        Directory.CreateDirectory(small);
+        string imgs = MakeImages(400);
+        foreach (string f in Directory.GetFiles(imgs).Take(10))
+            File.Copy(f, Path.Combine(small, Path.GetFileName(f)));
+        string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var screen = VmField<ThumbnailsOnScreen>("_thumbnails");
+        int slack = OrbitFileManager.Services.Thumbnails.ThumbnailService.MaxParallelThumbnails + 1;
+        try
+        {
+            // T1: dual pane, both panes in Thumbnails. The other pane's reloads (its watcher, here) do not stop this pane's.
+            if (!Vm.IsDualPane) await Vm.ToggleDualPaneAsync();
+            await Settle(600);
+            var r = await OpenThumbnailsTab(Vm.RightPane, small);
+            var a = await OpenThumbnailsTab(Vm.LeftPane, imgs);
+            await WithThumbnailsPaused(async () =>
+            {
+                await a.RefreshAsync(); // new items, a new job waiting for the slots
+                for (int i = 0; i < 3; i++)
+                    await r.RefreshAsync();
+            });
+            bool done = await WaitFor(() => Thumbs(a) == 400, 30000);
+            Check(done, $"T1: the other pane's reloads do not stop this pane's thumbnails ({Thumbs(a)} of 400)");
+
+            // T2: one pane. A hidden tab's load does not stop the thumbnails of the tab on screen, and makes none itself.
+            await Vm.ToggleDualPaneAsync();
+            await Settle(400);
+            var b = await OpenThumbnailsTab(Vm.LeftPane, small);
+            Vm.LeftPane.ActiveTab = a;
+            await Settle(400);
+            await WithThumbnailsPaused(async () =>
+            {
+                await a.RefreshAsync();
+                await b.RefreshAsync(); // hidden
+            });
+            done = await WaitFor(() => Thumbs(a) == 400, 30000);
+            Check(done, $"T2: a hidden tab's load does not stop the thumbnails of the tab on screen ({Thumbs(a)} of 400)");
+            await Settle(1000);
+            Check(Thumbs(b) == 0 && !screen.Jobs.IsRunning(b), $"T2: the hidden tab makes no thumbnails ({Thumbs(b)} of 10)");
+            Vm.LeftPane.ActiveTab = b;
+            done = await WaitFor(() => Thumbs(b) == 10, 15000);
+            Check(done, $"T2: shown again, it makes them ({Thumbs(b)} of 10)");
+
+            // T3: switched away while its thumbnails are made, and back: they are finished.
+            Vm.LeftPane.ActiveTab = a;
+            await Settle(400);
+            bool stoppedWhileHidden = false;
+            await WithThumbnailsPaused(async () =>
+            {
+                await a.RefreshAsync();
+                Vm.LeftPane.ActiveTab = b;
+                await b.RefreshAsync();
+                await Settle(500);
+                stoppedWhileHidden = !screen.Jobs.IsRunning(a);
+                Vm.LeftPane.ActiveTab = a;
+            });
+            done = await WaitFor(() => Thumbs(a) == 400, 30000);
+            Check(stoppedWhileHidden && done, $"T3: hidden, its thumbnails stop (stopped {stoppedWhileHidden}); shown again, they are finished ({Thumbs(a)} of 400)");
+
+            // T4: a closed tab's thumbnails stop, and the jobs let go of it.
+            BrowserTabViewModel? c = null;
+            await WithThumbnailsPaused(async () =>
+            {
+                c = await OpenThumbnailsTab(Vm.LeftPane, imgs);
+                Vm.LeftPane.CloseTab(c);
+            });
+            int atClose = Thumbs(c!);
+            await Settle(1500);
+            int later = Thumbs(c!);
+            Check(c!.IsClosed && later - atClose <= slack && !screen.Jobs.IsRunning(c),
+                $"T4: closing a tab stops its thumbnails ({atClose} at the close, {later} 1.5 s later; running {screen.Jobs.IsRunning(c)})");
+
+            // T5: restored tabs load at once; a hidden one that finishes listing last does not take the visible one's job.
+            string big = MakeBigFolder(15000);
+            BrowserTabViewModel? vis = null;
+            long visEnd = -1, hidEnd = -1;
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            await WithThumbnailsPaused(async () =>
+            {
+                await Vm.LeftPane.RestoreSessionAsync(new PaneSessionState
+                {
+                    Tabs =
+                    [
+                        new TabSessionState { Path = imgs, ViewMode = BrowserViewMode.Thumbnails },
+                        new TabSessionState { Path = big, ViewMode = BrowserViewMode.Thumbnails }
+                    ],
+                    ActiveTabIndex = 0
+                }, home, waitForLoads: false);
+                var v = Vm.LeftPane.Tabs[0];
+                var h = Vm.LeftPane.Tabs[1];
+                vis = v;
+                v.PropertyChanged += (_, e) => { if (e.PropertyName == nameof(BrowserTabViewModel.IsLoading) && !v.IsLoading && visEnd < 0) visEnd = sw.ElapsedMilliseconds; };
+                h.PropertyChanged += (_, e) => { if (e.PropertyName == nameof(BrowserTabViewModel.IsLoading) && !h.IsLoading && hidEnd < 0) hidEnd = sw.ElapsedMilliseconds; };
+                await WaitFor(() => !v.IsLoading && !h.IsLoading, 60000);
+                await Settle(300);
+            });
+            done = await WaitFor(() => Thumbs(vis!) == 400, 30000);
+            if (visEnd > hidEnd)
+                Log($"SKIP T5: the visible restored tab finished listing after the hidden one ({visEnd} ms vs {hidEnd} ms), so the hidden one could not have taken its job");
+            Check(done, $"T5: a restored hidden tab does not take the visible tab's thumbnails ({Thumbs(vis!)} of 400; listed at {visEnd} ms, hidden at {hidEnd} ms)");
+        }
+        finally
+        {
+            foreach (var tab in Vm.LeftPane.Tabs.Concat(Vm.RightPane.Tabs))
+                tab.ViewMode = BrowserViewMode.Details;
+            await ResetPanes(root);
+        }
+    }
+
+    // ── 1.3.6: commands that await act on the pane and tab they were given ──
+    static async Task TargetCaptureTest()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "orbit-targetcapture");
+        try { Directory.Delete(root, true); } catch { }
+        string dirL = Path.Combine(root, "L"), dirR = Path.Combine(root, "R"), dirX = Path.Combine(root, "X"), dirL2 = Path.Combine(root, "L2");
+        string subL = Path.Combine(dirL, "sub");
+        foreach (string d in new[] { dirL, dirR, dirX, dirL2, subL, Path.Combine(dirR, "sub") })
+            Directory.CreateDirectory(d);
+        File.WriteAllText(Path.Combine(dirL, "old.txt"), "o");
+        File.WriteAllText(Path.Combine(dirR, "r.txt"), "r");
+        File.WriteAllText(Path.Combine(dirL2, "l2.txt"), "l");
+        var rightCtl = (BrowserPaneControl)Win.FindName("RightPaneControl");
+        int errors = DispatcherErrors;
+        try
+        {
+            if (!Vm.IsDualPane) await Vm.ToggleDualPaneAsync();
+            await Settle(600);
+            var a = Vm.LeftPane.ActiveTab!;
+            var b = Vm.RightPane.ActiveTab!;
+            await a.NavigateAsync(dirL);
+            await b.NavigateAsync(dirR);
+            await Settle(600);
+            rightCtl.GetActiveListView().SelectedItem = Item(b, "r.txt");
+            await Settle(300);
+            string? RightSelection() => b.SelectedItem?.Name;
+            Check(RightSelection() == "r.txt", $"setup: the right pane selects r.txt ({RightSelection()})");
+
+            // C1: a typed path opens in the pane it was typed in, though a click in the other pane lands while it is checked.
+            bool tested = false;
+            for (int attempt = 1; attempt <= 5 && !tested; attempt++)
+            {
+                Vm.ActivatePane(Vm.LeftPane);
+                await a.NavigateAsync(dirL);
+                await Settle(200);
+                Task nav = Vm.NavigateToPathAsync(dirX);
+                // A local check can end on a worker thread before the command awaits it: then the folder opens at once
+                // and a click now comes too late to test anything.
+                if (nav.IsCompleted || a.IsLoading)
+                {
+                    await nav;
+                    Log($"  C1 attempt {attempt}: the check finished at once; trying again");
+                    continue;
+                }
+                Vm.SwitchActivePane();
+                await nav;
+                await Settle(300);
+                tested = true;
+                Check(PathsEq(a.CurrentPath, dirX) && PathsEq(b.CurrentPath, dirR),
+                    $"C1: a typed path opens in the pane it was typed in, not in the pane clicked meanwhile (left '{a.CurrentPath}', right '{b.CurrentPath}')");
+                Check(ReferenceEquals(Vm.ActivePane, Vm.RightPane), "C1: the pane clicked meanwhile stays active");
+            }
+            if (!tested)
+                Log("SKIP C1: the path check never waited");
+
+            // C1b: another tab of the same pane shown while the path is checked: it opens in the tab it was typed in (now
+            // hidden), and that hidden tab's step into a subfolder does not move the other pane (synchronized navigation).
+            Vm.ActivatePane(Vm.LeftPane);
+            await Vm.LeftPane.NewTabAsync(dirL2);
+            var a2 = Vm.LeftPane.ActiveTab!;
+            tested = false;
+            try
+            {
+                for (int attempt = 1; attempt <= 5 && !tested; attempt++)
+                {
+                    Vm.IsSyncNavigationEnabled = false;
+                    Vm.LeftPane.ActiveTab = a;
+                    await a.NavigateAsync(dirL);
+                    await b.NavigateAsync(dirR);
+                    Vm.IsSyncNavigationEnabled = true;
+                    await Settle(300);
+                    Task nav = Vm.NavigateToPathAsync(subL);
+                    if (nav.IsCompleted || a.IsLoading)
+                    {
+                        await nav;
+                        Log($"  C1b attempt {attempt}: the check finished at once; trying again");
+                        continue;
+                    }
+                    Vm.LeftPane.ActiveTab = a2;
+                    await nav;
+                    await Settle(1000);
+                    tested = true;
+                    Check(PathsEq(a.CurrentPath, subL) && PathsEq(a2.CurrentPath, dirL2),
+                        $"C1b: a typed path opens in the tab it was typed in, though another tab was shown meanwhile ('{a.CurrentPath}', shown tab '{a2.CurrentPath}')");
+                    Check(PathsEq(b.CurrentPath, dirR), $"C1b: that hidden tab's step does not move the other pane ('{b.CurrentPath}')");
+                }
+                if (!tested)
+                    Log("SKIP C1b: the path check never waited");
+            }
+            finally
+            {
+                Vm.IsSyncNavigationEnabled = false;
+                Vm.LeftPane.ActiveTab = a;
+                Vm.LeftPane.CloseTab(a2);
+                await a.NavigateAsync(dirL);
+                await b.NavigateAsync(dirR);
+                rightCtl.GetActiveListView().SelectedItem = Item(b, "r.txt");
+                await Settle(400);
+            }
+
+            // C2-C4: New Folder, New Text File and Rename, with a click in the other pane while the item is made or renamed.
+            async Task<string?> RunNameCommand(string what, Func<Task> open, Func<int, string> name)
+            {
+                for (int attempt = 1; attempt <= 3; attempt++)
+                {
+                    Vm.ActivatePane(Vm.LeftPane);
+                    await Settle(300);
+                    bool inWindow = false;
+                    string state = "the click was never made";
+                    string used = name(attempt);
+                    bool answered = await AnswerNameDialog(open, used, afterOk: () =>
+                    {
+                        // The command is still waiting for the disk, and has not reloaded the left tab yet.
+                        inWindow = LastDialogCommand is { IsCompleted: false } && !a.IsLoading;
+                        state = $"command {(LastDialogCommand is null ? "not started" : LastDialogCommand.IsCompleted ? "done" : "waiting")}, left tab loading {a.IsLoading}";
+                        Vm.SwitchActivePane();
+                    });
+                    if (!answered)
+                    {
+                        Check(false, $"{what}: the name dialog opened");
+                        return null;
+                    }
+                    await WaitFor(() => LastDialogCommand is { IsCompleted: true }, 10000);
+                    await Settle(800);
+                    if (inWindow)
+                        return used;
+                    Log($"  {what} attempt {attempt}: the command went on before the click ({state}); trying again");
+                }
+                Log($"SKIP {what}: the click never landed while the command waited");
+                return null;
+            }
+
+            if (await RunNameCommand("C2 New Folder", () => Vm.CreateNewFolderAsync(), n => n == 1 ? "made" : $"made {n}") is { } folder)
+            {
+                await WaitFor(() => a.SelectedItem?.Name == folder, 5000);
+                Check(Directory.Exists(Path.Combine(dirL, folder)) && a.SelectedItem?.Name == folder && RightSelection() == "r.txt",
+                    $"C2: New Folder selects '{folder}' in the tab it was made in ({a.SelectedItem?.Name}); the other pane keeps its selection ({RightSelection()})");
+            }
+
+            if (await RunNameCommand("C3 New Text File", () => Vm.CreateNewFileAsync(), n => n == 1 ? "made.txt" : $"made {n}.txt") is { } file)
+            {
+                await WaitFor(() => a.SelectedItem?.Name == file, 5000);
+                Check(File.Exists(Path.Combine(dirL, file)) && a.SelectedItem?.Name == file && RightSelection() == "r.txt",
+                    $"C3: New Text File selects '{file}' in the tab it was made in ({a.SelectedItem?.Name}); the other pane keeps its selection ({RightSelection()})");
+            }
+
+            string? renamed = await RunNameCommand("C4 Rename", async () =>
+            {
+                // old.txt, or what an attempt that came too late renamed it to
+                LeftPane.GetActiveListView().SelectedItem =
+                    a.DisplayedItems.First(i => i.Name == "old.txt" || i.Name.StartsWith("renamed ", StringComparison.Ordinal));
+                await Settle(200);
+                await Vm.RenameSelectedAsync();
+            }, n => $"renamed {n}.txt");
+            if (renamed is not null)
+            {
+                await WaitFor(() => a.SelectedItem?.Name == renamed, 5000);
+                Check(a.SelectedItem?.Name == renamed && RightSelection() == "r.txt",
+                    $"C4: Rename selects '{renamed}' in the tab F2 was pressed in ({a.SelectedItem?.Name}); the other pane keeps its selection ({RightSelection()})");
+            }
+
+            // C5: Swap: the two tabs on screen when it was asked swap folders, though another right tab is shown meanwhile.
+            Vm.ActivatePane(Vm.LeftPane);
+            await a.NavigateAsync(dirL);
+            await b.NavigateAsync(dirR);
+            await Vm.RightPane.NewTabAsync(dirX);
+            var b2 = Vm.RightPane.ActiveTab!;
+            Vm.RightPane.ActiveTab = b;
+            await Settle(400);
+            Task swap = Vm.SwapPanesAsync();
+            Vm.RightPane.ActiveTab = b2;
+            await swap;
+            await Settle(400);
+            Check(PathsEq(a.CurrentPath, dirR) && PathsEq(b.CurrentPath, dirL) && PathsEq(b2.CurrentPath, dirX),
+                $"C5: Swap swaps the tabs on screen when it was asked (left '{a.CurrentPath}', right '{b.CurrentPath}', tab shown meanwhile '{b2.CurrentPath}')");
+
+            // C6: Open Containing Folder, and the tab it was asked from is closed while the folder is checked: nothing
+            // opens in the tab shown next or in a new tab, and the status line says why.
+            Vm.ActivatePane(Vm.LeftPane);
+            int leftTabs = Vm.LeftPane.Tabs.Count;
+            tested = false;
+            for (int attempt = 1; attempt <= 5 && !tested; attempt++)
+            {
+                await Vm.LeftPane.NewTabAsync(dirL2);
+                var a3 = Vm.LeftPane.ActiveTab!;
+                await Settle(400);
+                LeftPane.GetActiveListView().SelectedItem = Item(a3, "l2.txt");
+                await Settle(200);
+                Vm.StatusMessage = "C6 not answered";
+                Task open = Vm.OpenContainingFolderAsync();
+                if (open.IsCompleted || a3.IsLoading)
+                {
+                    await open;
+                    Vm.LeftPane.CloseTab(a3);
+                    await Settle(300);
+                    Log($"  C6 attempt {attempt}: the check finished at once; trying again");
+                    continue;
+                }
+                Vm.LeftPane.CloseTab(a3);
+                var shownNext = Vm.LeftPane.ActiveTab!;
+                string shownPath = shownNext.CurrentPath;
+                await WaitFor(() => open.IsCompleted, 10000);
+                await open;
+                await Settle(600);
+                tested = true;
+                Check(a3.IsClosed && Vm.LeftPane.Tabs.Count == leftTabs && ReferenceEquals(Vm.LeftPane.ActiveTab, shownNext) && PathsEq(shownNext.CurrentPath, shownPath),
+                    $"C6: Open Containing Folder from a tab closed during the check opens nothing ({Vm.LeftPane.Tabs.Count} of {leftTabs} tabs, tab shown next '{shownNext.CurrentPath}', was '{shownPath}')");
+                Check(Vm.StatusMessage.StartsWith("Not opened:", StringComparison.Ordinal) && Vm.StatusMessage.Contains("was closed", StringComparison.Ordinal),
+                    $"C6: the status line says why nothing opened ('{Vm.StatusMessage}')");
+            }
+            if (!tested)
+                Log("SKIP C6: the folder check never waited");
+            Check(DispatcherErrors == errors, "no unexpected-error dialog was raised");
+        }
+        finally
+        {
+            Vm.IsSyncNavigationEnabled = false;
             await ResetPanes(root);
         }
     }
@@ -2347,6 +3321,104 @@ public static class Program
             Check(Item(right, "a.txt")?.ColorTagHex == "#3E63DD", $"a file inside keeps its tag ({Item(right, "a.txt")?.ColorTagHex})");
             File.WriteAllText(Path.Combine(renamed, "shots", "c.txt"), "c");
             Check(await WaitFor(() => right.DisplayedItems.Count == 3), $"the followed tab watches its new place ({right.DisplayedItems.Count})");
+
+            // 1.3.6: the folder on screen is renamed or moved (here as a queued move reports it) while the tab opens
+            // another folder. Started in one dispatcher turn, so the open is still under way when the follow comes.
+            var followRenamed = typeof(MainViewModel).GetMethod("FollowRenamedFolder", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+            void MoveFolderOnScreen(string from, string to)
+            {
+                right.ReleaseWatcher();
+                for (int attempt = 1; ; attempt++)
+                {
+                    try { Directory.Move(from, to); break; }
+                    catch (IOException) when (attempt < 20) { Thread.Sleep(50); } // blocks the UI thread: the open stays under way
+                }
+                followRenamed.Invoke(Vm, [from, to]);
+            }
+
+            string taken = Path.Combine(root, "taken"), v3 = Path.Combine(root, "scene_v3");
+            Task<bool> opening = right.NavigateAsync(taken);
+            MoveFolderOnScreen(renamed, v3);
+            bool opened = await opening;
+            await Settle(300);
+            Check(opened && PathsEq(right.CurrentPath, taken) && !right.IsLoading,
+                $"a move of the folder on screen does not cancel the open of another folder (opened {opened}, at {right.CurrentPath})");
+
+            // That open fails: the tab reloads the moved folder at its new place and keeps the reason once.
+            await right.NavigateAsync(Path.Combine(v3, "shots"));
+            await Settle(400);
+            string v4 = Path.Combine(root, "scene_v4");
+            Task<bool> missing = right.NavigateAsync(Path.Combine(root, "gone"));
+            MoveFolderOnScreen(v3, v4);
+            bool failed = !await missing;
+            bool reloaded = await WaitFor(() => !right.IsLoading && Item(right, "a.txt") is { } it && PathsEq(Path.GetDirectoryName(it.FullPath), Path.Combine(v4, "shots")));
+            await Settle(300);
+            Check(failed && reloaded && PathsEq(right.CurrentPath, Path.Combine(v4, "shots")) && right.ErrorMessage is not null && !right.IsUnavailable,
+                $"if that open fails, the tab shows the moved folder at its new place with the reason (failed {failed}, reloaded {reloaded}, at {right.CurrentPath}, message '{right.ErrorMessage}')");
+
+            // An open heading into the moved folder (Up from shots) goes on to its new place.
+            string v5 = Path.Combine(root, "scene_v5");
+            Task<bool> up = right.NavigateAsync(v4);
+            MoveFolderOnScreen(v4, v5);
+            bool landed = await WaitFor(() => !right.IsLoading && PathsEq(right.CurrentPath, v5) && Item(right, "shots") is not null);
+            await Settle(300);
+            Check(landed && right.ErrorMessage is null && !right.IsUnavailable,
+                $"an open heading into the moved folder lands at its new place (at {right.CurrentPath}, message '{right.ErrorMessage}')");
+            _ = up;
+
+            // F2 or Batch Rename in the right pane of a folder no tab shows, while the left tab is opening it (or a folder
+            // inside it): that open goes on to the new name. The rename released no watcher, and AfterFolderRenames then
+            // skipped the follow, so the open failed with 'does not exist' (or, listed just before the rename, landed on
+            // the old path, which is gone). Done as RenameSelectedAsync and
+            // AfterBatchRenameAsync do it, in the open's dispatcher turn: a real rename cannot be made to land while a
+            // local folder is still being listed.
+            var releaseInside = typeof(MainViewModel).GetMethod("ReleaseWatchersInside", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+            var afterRenames = typeof(MainViewModel).GetMethod("AfterFolderRenames", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+            int RenameFoldersNoTabShows(params (string From, string To)[] pairs)
+            {
+                var released = (List<BrowserTabViewModel>)releaseInside.Invoke(Vm, [pairs.Select(p => p.From).ToList()])!;
+                foreach (var (from, to) in pairs)
+                {
+                    for (int attempt = 1; ; attempt++)
+                    {
+                        try { Directory.Move(from, to); break; }
+                        catch (Exception ex) when ((ex is IOException or UnauthorizedAccessException) && attempt < 20) { Thread.Sleep(50); } // the open stays under way
+                    }
+                }
+                afterRenames.Invoke(Vm, [released, pairs.ToList()]);
+                return released.Count;
+            }
+
+            string parent = Path.Combine(root, "renamed-elsewhere");
+            string shotX = Path.Combine(parent, "shot_x"), shotY = Path.Combine(parent, "shot_y");
+            string b1 = Path.Combine(parent, "b1"), b2 = Path.Combine(parent, "b2");
+            Directory.CreateDirectory(shotX);
+            File.WriteAllText(Path.Combine(shotX, "x.txt"), "x");
+            Directory.CreateDirectory(b1);
+            Directory.CreateDirectory(Path.Combine(b2, "comp"));
+            File.WriteAllText(Path.Combine(b2, "comp", "c.txt"), "c");
+            await right.NavigateAsync(parent);
+            await left.NavigateAsync(root);
+            await Settle(400);
+
+            Task<bool> openX = left.NavigateAsync(shotX);
+            int releasedF2 = RenameFoldersNoTabShows((shotX, shotY));
+            bool atY = await WaitFor(() => !left.IsLoading && PathsEq(left.CurrentPath, shotY) && Item(left, "x.txt") is not null);
+            await Settle(300);
+            Check(releasedF2 == 0 && atY && left.ErrorMessage is null,
+                $"F2 of a folder no tab shows sends the open of it on to the new name (released {releasedF2}, at {left.CurrentPath}, message '{left.ErrorMessage}')");
+            _ = openX;
+
+            await left.NavigateAsync(root);
+            await Settle(300);
+            string v2b1 = Path.Combine(parent, "v2_b1"), v2b2 = Path.Combine(parent, "v2_b2");
+            Task<bool> openComp = left.NavigateAsync(Path.Combine(b2, "comp"));
+            int releasedBatch = RenameFoldersNoTabShows((b1, v2b1), (b2, v2b2));
+            bool inComp = await WaitFor(() => !left.IsLoading && PathsEq(left.CurrentPath, Path.Combine(v2b2, "comp")) && Item(left, "c.txt") is not null);
+            await Settle(300);
+            Check(releasedBatch == 0 && inComp && left.ErrorMessage is null,
+                $"a batch rename of folders no tab shows sends an open into one of them on to its new name (released {releasedBatch}, at {left.CurrentPath}, message '{left.ErrorMessage}')");
+            _ = openComp;
         }
         finally
         {
@@ -2366,6 +3438,12 @@ public static class Program
         File.WriteAllText(Path.Combine(src, "hero.mov"), "hero");
         File.WriteAllText(Path.Combine(src, "scene", "comp", "v001.nk"), "nk");
         for (int i = 0; i < 400; i++) File.WriteAllText(Path.Combine(src, $"frame_{i:D4}.exr"), "f");
+        string chain = Path.Combine(root, "chain");
+        for (int i = 1; i <= 3; i++)
+        {
+            Directory.CreateDirectory(Path.Combine(chain, $"shot_{i:D2}"));
+            File.WriteAllText(Path.Combine(chain, $"shot_{i:D2}", $"in_{i:D2}.txt"), "s");
+        }
         bool collecting = true;
         var messages = CollectMessages(() => Volatile.Read(ref collecting));
         try
@@ -2431,6 +3509,44 @@ public static class Program
             Check(Item(right, "hero.mov")?.ColorTagHex == "#E5484D" && Item(left, "v001.nk")?.Note == "final comp", "tags come back with the old names");
             File.WriteAllText(Path.Combine(dst, "scene", "comp", "v002.nk"), "nk");
             Check(await WaitFor(() => Item(left, "v002.nk") is not null), "the followed tab watches its folder again");
+
+            // 1.3.6: a batch rename that shifts numbered folders along (shot_01 -> shot_02, shot_02 -> shot_03,
+            // shot_03 -> shot_04) while the left tab is inside shot_01. Followed pair by pair, the open of shot_02 that
+            // the first pair started was sent on to shot_03, then shot_04: the tab landed in another shot's folder.
+            await left.NavigateAsync(Path.Combine(chain, "shot_01"));
+            await right.NavigateAsync(chain);
+            Vm.ActivePane = Vm.RightPane;
+            await Settle(400);
+            right.UpdateSelection([Item(right, "shot_01")!, Item(right, "shot_02")!, Item(right, "shot_03")!]);
+            _ = Application.Current.Dispatcher.BeginInvoke(() => { _ = Vm.OpenBatchRenameAsync(); });
+            dlg = null;
+            await WaitFor(() => (dlg = Application.Current.Windows.OfType<OrbitFileManager.Views.Dialogs.BatchRenameDialog>().FirstOrDefault(w => w.IsLoaded)) is not null, 4000);
+            Check(dlg is not null, "batch rename dialog opened (numbered folders)");
+            if (dlg is not { } shiftDlg) return;
+            await Settle(300);
+            ((TextBox)shiftDlg.FindName("BaseNameBox")).Text = "shot";
+            ((TextBox)shiftDlg.FindName("NumStartBox")).Text = "2";
+            ((TextBox)shiftDlg.FindName("NumDigitsBox")).Text = "2";
+            ((CheckBox)shiftDlg.FindName("NumberingCheck")).IsChecked = true;
+            const string shiftPlan = "shot_01>shot_02, shot_02>shot_03, shot_03>shot_04";
+            string plan = "";
+            await WaitFor(() => (plan = string.Join(", ",
+                (((ListView)shiftDlg.FindName("PreviewListView")).ItemsSource as IEnumerable<OrbitFileManager.Services.FileOperations.BatchRenamePreviewItem>
+                    ?? Enumerable.Empty<OrbitFileManager.Services.FileOperations.BatchRenamePreviewItem>()).Select(p => $"{p.OriginalName}>{p.NewName}"))) == shiftPlan, 4000);
+            Check(plan == shiftPlan, $"setup: the plan shifts the names along in list order ({plan})");
+            ((Button)shiftDlg.FindName("ApplyBtn")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            bool shifted = await WaitFor(() => Item(right, "shot_04") is not null && Item(right, "shot_01") is null &&
+                                               !PathsEq(left.CurrentPath, Path.Combine(chain, "shot_01")) && !left.IsLoading);
+            await Settle(500);
+            Check(shifted && PathsEq(left.CurrentPath, Path.Combine(chain, "shot_02")) && Item(left, "in_01.txt") is not null && messages.Count == 0,
+                $"a batch that shifts folder names along takes a tab inside one to that folder's new name (shifted {shifted}, at {left.CurrentPath}, " +
+                $"lists {string.Join(", ", left.DisplayedItems.Select(i => i.Name))}, {(messages.Count == 0 ? "no error" : string.Join(", ", messages))})");
+
+            await Vm.UndoLastBatchRenameAsync();
+            bool unshifted = await WaitFor(() => Item(right, "shot_01") is not null && Item(right, "shot_04") is null &&
+                                                 PathsEq(left.CurrentPath, Path.Combine(chain, "shot_01")) && !left.IsLoading);
+            await Settle(400);
+            Check(unshifted && Item(left, "in_01.txt") is not null, $"its undo takes the tab back to shot_01 (at {left.CurrentPath})");
         }
         finally
         {
@@ -2438,6 +3554,1671 @@ public static class Program
             await ResetPanes(root);
         }
     }
+
+    // ── 1.3.6: a dialog that changes files cannot close while it does; cancelling is allowed only before anything
+    // changed, and the main window learns what really changed ──
+    static async Task DialogBusyTest()
+    {
+        ClearTags();
+        string root = Path.Combine(Path.GetTempPath(), "orbit-dialogbusy");
+        try { Directory.Delete(root, true); } catch { }
+        string ren = Path.Combine(root, "ren"), scene = Path.Combine(ren, "scene"), dups = Path.Combine(root, "dups");
+        Directory.CreateDirectory(scene);
+        Directory.CreateDirectory(dups);
+        for (int i = 1; i <= 40; i++) File.WriteAllText(Path.Combine(ren, $"a{i:D2}.txt"), "a");
+        File.WriteAllText(Path.Combine(scene, "shot.txt"), "s");
+        var renameService = VmField<BatchRenameService>("_batchRenameService");
+        var fileOperations = VmField<FileOperationService>("_fileOperationService");
+        try
+        {
+            await BatchRenameBusyChecks(ren, scene);
+            await DuplicateFinderBusyChecks(dups);
+        }
+        finally
+        {
+            SetVmField("_batchRenameService", renameService);
+            SetVmField("_fileOperationService", fileOperations);
+            await ResetPanes(root);
+        }
+    }
+
+    /// <summary>Opens Batch Rename on the active tab's selection, types a prefix and waits for its preview.</summary>
+    static async Task<OrbitFileManager.Views.Dialogs.BatchRenameDialog?> OpenBatchRenameDialog(string prefix, int expected)
+    {
+        _ = Application.Current.Dispatcher.BeginInvoke(() => { _ = Vm.OpenBatchRenameAsync(); });
+        OrbitFileManager.Views.Dialogs.BatchRenameDialog? dlg = null;
+        await WaitFor(() => (dlg = Application.Current.Windows.OfType<OrbitFileManager.Views.Dialogs.BatchRenameDialog>()
+            .FirstOrDefault(w => w.IsLoaded && w.IsVisible)) is not null, 4000);
+        if (dlg is null)
+            return null;
+        ((TextBox)dlg.FindName("PrefixBox")).Text = prefix;
+        var summary = (TextBlock)dlg.FindName("PlanSummaryText");
+        var apply = (Button)dlg.FindName("ApplyBtn");
+        await WaitFor(() => apply.IsEnabled && summary.Text.StartsWith($"{expected} of"), 4000);
+        return dlg;
+    }
+
+    static async Task BatchRenameBusyChecks(string ren, string scene)
+    {
+        const string Red = "#E5484D";
+        var logger = VmField<OrbitFileManager.Services.Settings.StructuredLogger>("_logger");
+        var entered = new ManualResetEventSlim();
+        var gate = new ManualResetEventSlim();
+        var failEntered = new ManualResetEventSlim();
+        var failGate = new ManualResetEventSlim();
+        bool collecting = true;
+        var messages = CollectMessages(() => Volatile.Read(ref collecting));
+        try
+        {
+            if (!Vm.IsDualPane) await Vm.ToggleDualPaneAsync();
+            await Settle(600);
+            var left = Vm.LeftPane.ActiveTab!;
+            var right = Vm.RightPane.ActiveTab!;
+            await left.NavigateAsync(ren);
+            await right.NavigateAsync(scene);
+            Vm.ActivePane = Vm.LeftPane;
+            await Settle(500);
+            List<FileEntryItem> Files() => left.DisplayedItems.Where(i => !i.IsDirectory).ToList();
+            int OnDisk(string prefix) => Directory.GetFileSystemEntries(ren, prefix + "*").Length;
+            static Button ApplyOf(Window d) => (Button)d.FindName("ApplyBtn");
+            static void Click(Button b) => b.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            // What Esc and Cancel do. A dialog that has closed already (a regression) only gets Close().
+            static void Esc(Window d) { try { d.DialogResult = false; } catch (InvalidOperationException) { d.Close(); } }
+
+            // B1: Cancel while Apply still checks the names (nothing renamed yet) closes the dialog and renames nothing.
+            int errors = DispatcherErrors;
+            left.UpdateSelection(Files());
+            var dlg = await OpenBatchRenameDialog("x_", 40);
+            Check(dlg is not null, "B1 setup: Batch Rename opened with 40 files planned");
+            if (dlg is null) return;
+            var apply = ApplyOf(dlg);
+            var rules = dlg.FindName("RulesPanel") as FrameworkElement;
+            Click(apply);
+            string applyText = $"{apply.Content}";
+            bool rulesOff = rules is { IsEnabled: false };
+            Esc(dlg);
+            await Task.Delay(1500);
+            await Settle(300);
+            Check(applyText == "Checking…" && rulesOff,
+                $"B1: Apply says it checks the names, with the rules off ('{applyText}', rules {(rules is null ? "missing" : rulesOff ? "off" : "on")})");
+            Check(!dlg.IsVisible && OnDisk("x_") == 0 && DispatcherErrors == errors && !Vm.CanUndoBatchRename,
+                $"B1: closed while checking: nothing renamed, no error ({OnDisk("x_")} renamed, {DispatcherErrors - errors} error(s), undo offered {Vm.CanUndoBatchRename})");
+            if (OnDisk("x_") > 0)
+            {
+                // A regression renamed them: give the names back so the next checks start from the same fixture.
+                foreach (string f in Directory.GetFiles(ren, "x_*")) File.Move(f, Path.Combine(ren, Path.GetFileName(f)[2..]));
+                await WaitFor(() => Item(left, "a01.txt") is not null && !left.IsLoading, 5000);
+                await Settle(300);
+            }
+
+            // B2: while the names change on disk (held after the first move), the dialog says so and refuses to close.
+            int moves = 0;
+            SetVmField("_batchRenameService", new BatchRenameService(logger, _ =>
+            {
+                if (Interlocked.Increment(ref moves) == 2)
+                {
+                    entered.Set();
+                    gate.Wait(TimeSpan.FromSeconds(30));
+                }
+            }));
+            left.UpdateSelection([Item(left, "a01.txt")!]);
+            Vm.SetColorTag(Red);
+            left.UpdateSelection([.. Files(), Item(left, "scene")!]);
+            errors = DispatcherErrors;
+            dlg = await OpenBatchRenameDialog("sc_", 41);
+            Check(dlg is not null, "B2 setup: Batch Rename opened with 40 files and the folder another tab is inside");
+            if (dlg is null) return;
+            apply = ApplyOf(dlg);
+            Click(apply);
+            bool held = await Task.Run(() => entered.Wait(10000));
+            var cancel = dlg.FindName("CancelBtn") as Button;
+            rules = dlg.FindName("RulesPanel") as FrameworkElement;
+            Check(held && cancel is { IsEnabled: false } && rules is { IsEnabled: false } && $"{apply.Content}" == "Renaming…",
+                $"B2: while renaming, Apply says so and Cancel and the rules are off (held {held}, '{apply.Content}', cancel {(cancel is null ? "missing" : cancel.IsEnabled ? "on" : "off")}, rules {(rules is null ? "missing" : rules.IsEnabled ? "on" : "off")})");
+            Esc(dlg);
+            bool? resultAfterEsc = dlg.DialogResult;
+            dlg.Close(); // the close box, Alt+F4
+            await Settle(300);
+            string summaryText = ((TextBlock)dlg.FindName("PlanSummaryText")).Text;
+            Check(dlg.IsVisible && resultAfterEsc is null && dlg.DialogResult is null,
+                $"B2: Esc and the close box are refused while renaming, and leave no result behind (visible {dlg.IsVisible}, result {resultAfterEsc?.ToString() ?? "none"}, '{summaryText}')");
+
+            // B3: the held rename finishes after that Esc: the app learns what it renamed (tags, the tab inside, Undo).
+            gate.Set();
+            bool closedByItself = await WaitFor(() => !dlg.IsVisible, 10000);
+            string sceneNew = Path.Combine(ren, "sc_scene");
+            bool landed = await WaitFor(() => Item(left, "sc_a01.txt") is not null && PathsEq(right.CurrentPath, sceneNew) &&
+                !right.IsLoading && !left.IsLoading && Vm.StatusMessage.StartsWith("Batch renamed"), 10000);
+            await Settle(400);
+            Check(closedByItself && landed && OnDisk("sc_") == 41,
+                $"B3: the rename finished and the dialog closed by itself ({OnDisk("sc_")} of 41 renamed, right tab at {right.CurrentPath}, '{Vm.StatusMessage}')");
+            Check(Item(left, "sc_a01.txt")?.ColorTagHex == Red, $"B3: the tag followed its file ({Item(left, "sc_a01.txt")?.ColorTagHex ?? "none"})");
+            var undoButton = FindAll<Button>(Win).First(b => ReferenceEquals(b.Command, Vm.UndoLastBatchRenameCommand));
+            Check(Vm.CanUndoBatchRename && undoButton.Visibility == Visibility.Visible,
+                $"B3: Undo is offered (undo {Vm.CanUndoBatchRename}, button {undoButton.Visibility})");
+            File.WriteAllText(Path.Combine(sceneNew, "new.txt"), "n");
+            Check(await WaitFor(() => Item(right, "new.txt") is not null), "B3: the tab inside the renamed folder followed it and watches it");
+            Check(DispatcherErrors == errors && messages.Count == 0,
+                $"B3: no error ({DispatcherErrors - errors} dispatcher error(s), messages: {string.Join(", ", messages)})");
+            await Vm.UndoLastBatchRenameAsync();
+            bool undone = await WaitFor(() => Item(left, "a01.txt") is not null && PathsEq(right.CurrentPath, scene) && !right.IsLoading && !left.IsLoading, 10000);
+            await Settle(400);
+            Check(undone && OnDisk("sc_") == 0 && Item(left, "a01.txt")?.ColorTagHex == Red,
+                $"B3: Undo gives the names and the tag back ({OnDisk("sc_")} left renamed, '{Vm.StatusMessage}')");
+
+            // B4: Esc refused while renaming, then the rename fails and rolls back: the error shows in the dialog, and
+            // Cancel closes it afterwards (WPF cleared the refused Esc's result).
+            int failMoves = 0;
+            SetVmField("_batchRenameService", new BatchRenameService(logger, _ =>
+            {
+                if (Interlocked.Increment(ref failMoves) == 2)
+                {
+                    failEntered.Set();
+                    failGate.Wait(TimeSpan.FromSeconds(30));
+                    throw new IOException("The harness made this move fail.");
+                }
+            }));
+            left.UpdateSelection(Files());
+            errors = DispatcherErrors;
+            dlg = await OpenBatchRenameDialog("zz_", 40);
+            Check(dlg is not null, "B4 setup: Batch Rename opened with 40 files planned");
+            if (dlg is null) return;
+            apply = ApplyOf(dlg);
+            Click(apply);
+            held = await Task.Run(() => failEntered.Wait(10000));
+            Esc(dlg); // refused: renaming
+            failGate.Set();
+            var banner = (TextBlock)dlg.FindName("ErrorBannerText");
+            bool failed = await WaitFor(() => banner.Text.Contains("The harness made this move fail") && $"{apply.Content}" == "Apply Batch Rename", 10000);
+            await Settle(200);
+            Check(held && failed && dlg.IsVisible && OnDisk("zz_") == 0 && OnDisk("a") == 40 && OnDisk(".orbit_ren_") == 0,
+                $"B4: the failed rename shows its error in the dialog, which is still open, and every name is back (visible {dlg.IsVisible}, '{banner.Text}', {OnDisk("zz_")} renamed)");
+            Esc(dlg); // allowed again
+            bool cancelled = await WaitFor(() => !dlg.IsVisible, 3000);
+            await Settle(300);
+            Check(cancelled && !Vm.CanUndoBatchRename && !Vm.StatusMessage.StartsWith("Batch renamed") && DispatcherErrors == errors && messages.Count == 0,
+                $"B4: Cancel then closes it and nothing counts as renamed (closed {cancelled}, undo {Vm.CanUndoBatchRename}, '{Vm.StatusMessage}', {DispatcherErrors - errors} error(s))");
+        }
+        finally
+        {
+            gate.Set();
+            failGate.Set();
+            Volatile.Write(ref collecting, false);
+            await Task.Delay(150); // lets the message clicker's last round finish
+        }
+    }
+
+    static async Task DuplicateFinderBusyChecks(string dups)
+    {
+        var data = new byte[64 * 1024];
+        new Random(7).NextBytes(data);
+        string d1 = Path.Combine(dups, "d1.bin"), d2 = Path.Combine(dups, "d2.bin"), d3 = Path.Combine(dups, "d3.bin");
+        File.WriteAllBytes(Path.Combine(dups, "u.bin"), data.Select(b => (byte)(b ^ 0xFF)).ToArray());
+        // Three copies; Keep Oldest keeps d1.
+        void MakeCopies()
+        {
+            int age = 3;
+            foreach (string d in new[] { d1, d2, d3 })
+            {
+                if (!File.Exists(d)) File.WriteAllBytes(d, data);
+                File.SetLastWriteTime(d, DateTime.Now.AddHours(-age--));
+            }
+        }
+        MakeCopies();
+        bool AllThere() => File.Exists(d1) && File.Exists(d2) && File.Exists(d3);
+
+        var entered = new ManualResetEventSlim();
+        var gate = new ManualResetEventSlim();
+        // The dialog gets the service when it opens. The Recycle Bin is played by a delete of the fixture's own files.
+        SetVmField("_fileOperationService", new FileOperationService(
+            VmField<OrbitFileManager.Services.Settings.StructuredLogger>("_logger"),
+            hasNoRecycleBin: _ => false,
+            shellRecycle: paths =>
+            {
+                entered.Set();
+                gate.Wait(TimeSpan.FromSeconds(30));
+                foreach (string p in paths.Where(p => p.StartsWith(dups, StringComparison.OrdinalIgnoreCase)))
+                    File.Delete(p);
+                return (0, false);
+            }));
+        OrbitFileManager.Views.Dialogs.DuplicateFinderDialog? dlg = null;
+        System.ComponentModel.DependencyPropertyDescriptor? textProp = null;
+        TextBlock? footer = null;
+        var lateWrites = new List<string>();
+        bool answering = true;
+        EventHandler onFooter = (_, _) => { if (dlg is { IsVisible: false }) lock (lateWrites) lateWrites.Add(footer?.Text ?? ""); };
+        try
+        {
+            if (Vm.IsDualPane) await Vm.ToggleDualPaneAsync();
+            var tab = Vm.ActiveTab!;
+            await tab.NavigateAsync(dups);
+            tab.UpdateSelection([]);
+            await Settle(400);
+            static void Click(Button b) => b.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Button KeepOldest() => FindAll<Button>(dlg!).First(b => Equals(b.Content, "Keep Oldest per Group"));
+            Button recycle = null!, scan = null!;
+            ListView list = null!;
+            // Opens the Duplicate Finder on the fixture with the 2 newest copies checked. Called again before a step
+            // when a regression closed the dialog, so each step checks its own rule.
+            async Task<bool> OpenFinder(string step)
+            {
+                if (dlg is { IsVisible: true })
+                    return true;
+                MakeCopies();
+                _ = Application.Current.Dispatcher.BeginInvoke(() => { _ = Vm.OpenDuplicateFinderAsync(); });
+                await WaitFor(() => (dlg = Application.Current.Windows.OfType<OrbitFileManager.Views.Dialogs.DuplicateFinderDialog>()
+                    .FirstOrDefault(w => w.IsLoaded && w.IsVisible)) is not null, 5000);
+                if (dlg is null)
+                {
+                    Check(false, $"{step} setup: Duplicate Finder opened");
+                    return false;
+                }
+                footer = (TextBlock)dlg.FindName("StatusFooterText");
+                recycle = (Button)dlg.FindName("RecycleSelectedButton");
+                scan = (Button)dlg.FindName("StartScanButton");
+                list = (ListView)dlg.FindName("DuplicatesListView");
+                await WaitFor(() => footer.Text.StartsWith("Scanned"), 10000);
+                Click(KeepOldest());
+                await Settle(200);
+                Check(recycle.IsEnabled && list.Items.Count == 3, $"{step} setup: one group of 3 copies, the 2 newest checked ('{footer.Text}', '{recycle.Content}')");
+                return true;
+            }
+            // Answers each question with Cancel and keeps its text. From the background: should the check not wait
+            // after all, the question opens inside the click, and nothing else could answer it.
+            var questions = new List<string>();
+            int Asked() { lock (questions) return questions.Count; }
+            _ = Task.Run(async () =>
+            {
+                while (Volatile.Read(ref answering))
+                {
+                    await Task.Delay(50);
+                    await Application.Current.Dispatcher.InvokeAsync(() =>
+                    {
+                        if (!Volatile.Read(ref answering)) return;
+                        var c = Application.Current.Windows.OfType<OrbitFileManager.Views.Dialogs.ConfirmActionDialog>().FirstOrDefault(w => w.IsLoaded && w.IsVisible);
+                        if (c is null) return;
+                        lock (questions) questions.Add((c.FindName("MessageBodyText") as TextBlock)?.Text ?? "");
+                        c.DialogResult = false;
+                    });
+                }
+            });
+            if (!await OpenFinder("D1"))
+                return;
+
+            // D1: closing while the click checks for a Recycle Bin (the drive types are forgotten, so it waits) neither
+            // crashes nor deletes; the question still comes and can be answered.
+            int errors = DispatcherErrors;
+            NetworkPaths.Reset();
+            Click(recycle);
+            dlg!.Close();
+            bool asked = await WaitFor(() => Asked() == 1, 5000);
+            await Settle(300);
+            Check(asked && dlg!.IsVisible && AllThere() && DispatcherErrors == errors && recycle.IsEnabled,
+                $"D1: closing during the Recycle Bin check is refused, no error, nothing deleted, Recycle on again (asked {asked}, visible {dlg.IsVisible}, {DispatcherErrors - errors} error(s), recycle {recycle.IsEnabled})");
+
+            // D2: the 'EVERY copy checked' warning is about the ticks at the click, though Scan Folder is pressed during
+            // the check (a click raised on it reaches it even though it is off).
+            if (!await OpenFinder("D2"))
+                return;
+            foreach (var entry in list.Items.OfType<OrbitFileManager.Services.Productivity.DuplicateFileEntry>())
+                entry.IsMarkedForRemoval = true;
+            await Settle(200);
+            int asksBefore = Asked();
+            NetworkPaths.Reset();
+            Click(recycle);
+            Click(scan);
+            asked = await WaitFor(() => Asked() == asksBefore + 1, 5000);
+            string body;
+            lock (questions) body = questions.Count > asksBefore ? questions[asksBefore] : "";
+            await Settle(300);
+            Check(asked && body.StartsWith("WARNING: At least one duplicate group has EVERY copy checked") && AllThere(),
+                $"D2: the question warns that every copy is checked, and Cancel deletes nothing ('{body.Split('\n')[0]}')");
+            var entries = list.Items.OfType<OrbitFileManager.Services.Productivity.DuplicateFileEntry>().ToList();
+            Check(entries.Count == 3 && entries.All(e => e.IsMarkedForRemoval),
+                $"D2: Scan Folder pressed during the check did not scan (the list and its ticks are as they were: {entries.Count(e => e.IsMarkedForRemoval)} of {entries.Count} checked)");
+
+            // D3: during the delete (held in the Recycle Bin step) the dialog cannot close, scan or change ticks; when it
+            // is done the main window refreshes, and nothing runs behind the closed dialog.
+            Volatile.Write(ref answering, false);
+            await Task.Delay(150);
+            if (!await OpenFinder("D3"))
+                return;
+            Click(KeepOldest());
+            await Settle(200);
+            textProp = System.ComponentModel.DependencyPropertyDescriptor.FromProperty(TextBlock.TextProperty, typeof(TextBlock));
+            textProp.AddValueChanged(footer, onFooter);
+            errors = DispatcherErrors;
+            StartAutoConfirm();
+            Click(recycle);
+            bool held = await Task.Run(() => entered.Wait(10000));
+            _autoConfirm = false;
+            var panel = dlg.FindName("ScanControlsPanel") as FrameworkElement;
+            var close = dlg.FindName("CloseButton") as Button;
+            var ticks = FindAll<CheckBox>(list);
+            Check(held && !scan.IsEnabled && panel is { IsEnabled: false } && close is { IsEnabled: false } && !recycle.IsEnabled &&
+                  $"{recycle.Content}" == "Moving to Recycle Bin…" && ticks.Count > 0 && ticks.All(t => !t.IsEnabled),
+                $"D3: during the delete Scan Folder, the scan controls, Close, Recycle and the ticks are off (held {held}, scan {scan.IsEnabled}, panel {(panel is null ? "missing" : panel.IsEnabled ? "on" : "off")}, close {(close is null ? "missing" : close.IsEnabled ? "on" : "off")}, '{recycle.Content}', {ticks.Count(t => t.IsEnabled)} of {ticks.Count} ticks on)");
+            // A tick event (from any path) during the delete must not switch Recycle back on for a second delete.
+            if (ticks.Count > 0) ticks[0].RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ToggleButton.CheckedEvent));
+            Check(!recycle.IsEnabled && $"{recycle.Content}" == "Moving to Recycle Bin…",
+                $"D3: a tick event during the delete leaves Recycle off and saying what it does ('{recycle.Content}', {recycle.IsEnabled})");
+            dlg!.Close();
+            await Settle(300);
+            Check(dlg.IsVisible, $"D3: the dialog cannot close during the delete ('{footer!.Text}')");
+            gate.Set();
+            bool done = await WaitFor(() => footer.Text == "Moved 2 duplicate files to the Recycle Bin.", 10000);
+            Check(done && dlg.IsVisible && File.Exists(d1) && !File.Exists(d2) && !File.Exists(d3),
+                $"D3: the delete finishes and says so in the open dialog ('{footer.Text}', visible {dlg.IsVisible})");
+
+            // D4: after a delete whose rescan cannot run (the folder box holds a folder that is not there), the list does
+            // not offer the deleted files again.
+            MakeCopies();
+            var folderBox = (TextBox)dlg.FindName("TargetFolderBox");
+            folderBox.Text = dups;
+            Click(scan);
+            bool rescanned = await WaitFor(() => footer.Text.StartsWith("Scanned") && list.Items.Count == 3, 10000);
+            Click(KeepOldest());
+            await Settle(200);
+            folderBox.Text = Path.Combine(dups, "not-there");
+            StartAutoConfirm();
+            Click(recycle);
+            bool deleted = await WaitFor(() => footer.Text == "Moved 2 duplicate files to the Recycle Bin." && !File.Exists(d2) && !File.Exists(d3), 10000);
+            _autoConfirm = false;
+            await Settle(200);
+            Check(rescanned && deleted && list.Items.Count == 0 && !recycle.IsEnabled,
+                $"D4: deleted files that cannot be rescanned are not listed again (rescanned {rescanned}, deleted {deleted}, {list.Items.Count} listed, recycle {recycle.IsEnabled})");
+            try { dlg.Close(); } catch (InvalidOperationException) { }
+            bool gone = await WaitFor(() => !dlg.IsVisible, 3000);
+            bool refreshed = await WaitFor(() => Vm.StatusMessage == "Refreshed tabs after duplicate cleanup.", 3000);
+            await Task.Delay(1000);
+            await Settle(200);
+            Check(gone && refreshed, $"D3: closed afterwards, the main window refreshes from what was deleted ('{Vm.StatusMessage}')");
+            List<string> late;
+            lock (lateWrites) late = [.. lateWrites];
+            Check(late.Count == 0, $"D3: nothing scans or writes behind the closed dialog ({string.Join(" | ", late)})");
+            Check(DispatcherErrors == errors, $"D3: no error ({DispatcherErrors - errors})");
+        }
+        finally
+        {
+            Volatile.Write(ref answering, false);
+            _autoConfirm = false;
+            gate.Set();
+            if (textProp is not null && footer is not null) textProp.RemoveValueChanged(footer, onFooter);
+            if (dlg is { IsVisible: true })
+            {
+                try { dlg.Close(); } catch (InvalidOperationException) { }
+            }
+            await Settle(200);
+        }
+    }
+
+    // ── 1.3.6: a key goes to the control that has it and acts on the active pane; a held key acts once; a second
+    // Ctrl+Z while an undo runs is refused ──
+    static BrowserPaneControl RightPaneCtl => (BrowserPaneControl)Win.FindName("RightPaneControl");
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool GetKeyboardState(byte[] state);
+    [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool SetKeyboardState(byte[] state);
+
+    /// <summary>
+    /// Sets the modifier keys this thread sees held. WPF reads Keyboard.Modifiers from the thread's key state table, so
+    /// a chord can be raised without sending any input to the desktop.
+    /// </summary>
+    static void HoldModifiers(ModifierKeys mods)
+    {
+        var state = new byte[256];
+        GetKeyboardState(state);
+        void Set(bool down, params int[] keys) { foreach (int vk in keys) state[vk] = (byte)(down ? 0x80 : 0); }
+        Set((mods & ModifierKeys.Control) != 0, 0x11, 0xA2, 0xA3);
+        Set((mods & ModifierKeys.Shift) != 0, 0x10, 0xA0, 0xA1);
+        Set((mods & ModifierKeys.Alt) != 0, 0x12, 0xA4, 0xA5);
+        SetKeyboardState(state);
+    }
+
+    static readonly System.Reflection.MethodInfo SetRepeatMethod =
+        typeof(KeyEventArgs).GetMethod("SetRepeat", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+
+    /// <summary>
+    /// A key press on <paramref name="target"/> as real input delivers it: PreviewKeyDown, then KeyDown unless that was
+    /// handled, with <paramref name="mods"/> held. <paramref name="repeat"/> makes it the auto-repeat of a held key.
+    /// Returns whether PreviewKeyDown was handled (the window took the key; the focused control did not get it).
+    /// </summary>
+    static bool PressChord(UIElement target, Key key, ModifierKeys mods = ModifierKeys.None, bool repeat = false)
+    {
+        HoldModifiers(mods);
+        try
+        {
+            var args = new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(target)!, 0, key) { RoutedEvent = Keyboard.PreviewKeyDownEvent };
+            if (repeat) SetRepeatMethod.Invoke(args, [true]);
+            target.RaiseEvent(args);
+            if (args.Handled)
+                return true;
+            args.RoutedEvent = Keyboard.KeyDownEvent;
+            target.RaiseEvent(args);
+            return false;
+        }
+        finally
+        {
+            HoldModifiers(ModifierKeys.None);
+        }
+    }
+
+    /// <summary>
+    /// A key going down (or up) through WPF's input manager to the element with keyboard focus, as real keyboard input
+    /// arrives: PreviewKeyDown, KeyDown, then a dialog's default (IsDefault) button, which a raised event
+    /// (<see cref="PressChord"/>) never reaches. WPF counts a key that goes down again before it went up as the
+    /// auto-repeat of a held key. Returns whether PreviewKeyDown was handled.
+    /// </summary>
+    static bool SendKey(Key key, bool up = false)
+    {
+        var source = (Keyboard.FocusedElement is Visual focused ? PresentationSource.FromVisual(focused) : null) ?? PresentationSource.FromVisual(Win)!;
+        var args = new KeyEventArgs(Keyboard.PrimaryDevice, source, Environment.TickCount, key)
+        {
+            RoutedEvent = up ? Keyboard.PreviewKeyUpEvent : Keyboard.PreviewKeyDownEvent
+        };
+        InputManager.Current.ProcessInput(args);
+        return args.Handled;
+    }
+
+    /// <summary>
+    /// The dialog of type <typeparamref name="T"/> once it is open, with keyboard focus in it (a dialog without a focused
+    /// control takes the keys itself, as when Windows activates it), or null.
+    /// </summary>
+    static async Task<T?> OpenedDialog<T>() where T : Window
+    {
+        T? dialog = null;
+        await WaitFor(() => (dialog = Application.Current.Windows.OfType<T>().FirstOrDefault(w => w.IsLoaded && w.IsVisible)) is not null, 4000);
+        if (dialog is null)
+            return null;
+        await Settle(200);
+        bool FocusInDialog() => Keyboard.FocusedElement is DependencyObject focused && ReferenceEquals(Window.GetWindow(focused), dialog);
+        if (!FocusInDialog())
+        {
+            dialog.Activate();
+            Keyboard.Focus(dialog);
+        }
+        if (!FocusInDialog())
+        {
+            // Keys sent now would reach the main window instead.
+            Log($"'{dialog.Title}' did not take keyboard focus ({Keyboard.FocusedElement?.GetType().Name ?? "none"}); closed without an answer");
+            try { dialog.DialogResult = false; } catch (InvalidOperationException) { dialog.Close(); }
+            return null;
+        }
+        return dialog;
+    }
+
+    /// <summary>Closes the dialogs <paramref name="close"/> picks as soon as they open (Cancel) and remembers their titles.</summary>
+    static List<string> CancelDialogs(Func<bool> keepGoing, Func<Window, bool> close)
+    {
+        var seen = new List<string>();
+        _ = Task.Run(async () =>
+        {
+            while (keepGoing())
+            {
+                await Task.Delay(50);
+                await Application.Current.Dispatcher.InvokeAsync(() =>
+                {
+                    foreach (var w in Application.Current.Windows.OfType<Window>().Where(w => w != Win && w.IsLoaded && w.IsVisible && close(w)).ToList())
+                    {
+                        lock (seen) seen.Add(w.Title);
+                        try { w.DialogResult = false; } catch (InvalidOperationException) { w.Close(); }
+                    }
+                });
+            }
+        });
+        return seen;
+    }
+
+    static async Task KeyScopeTest()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "orbit_keys_" + DateTime.Now.Ticks);
+        string a = Path.Combine(root, "a"), inner = Path.Combine(a, "inner");
+        string leftDir = Path.Combine(root, "left"), rightDir = Path.Combine(root, "right");
+        string l = Path.Combine(leftDir, "L"), r = Path.Combine(rightDir, "R");
+        string pasteDir = Path.Combine(root, "paste"), undoDir = Path.Combine(root, "undo"), holdDir = Path.Combine(root, "hold");
+        foreach (string d in new[] { inner, l, r, pasteDir, undoDir, holdDir }) Directory.CreateDirectory(d);
+        File.WriteAllText(Path.Combine(a, "file.txt"), "f");
+        File.WriteAllText(Path.Combine(pasteDir, "one.txt"), "1");
+        string two = Path.Combine(holdDir, "two.txt");
+        File.WriteAllText(two, "2");
+        string clipFile = Path.Combine(root, "clip.txt");
+        File.WriteAllText(clipFile, "c");
+        const int UndoCount = 300;
+        for (int i = 0; i < UndoCount; i++) File.WriteAllText(Path.Combine(undoDir, $"f{i:D3}.txt"), "u");
+
+        var settings = VmField<OrbitFileManager.Services.Settings.SettingsService>("_settingsService");
+        bool confirmBefore = settings.Current.ConfirmRecycleBinDelete;
+        var queue = Vm.OperationQueue;
+        var originalResolver = queue.ConflictResolver;
+        int resolverCalls = 0;
+        bool collecting = true, closeRenameDialog = false, keepQuestions = false;
+        var dialogs = CancelDialogs(() => Volatile.Read(ref collecting),
+            w => !Volatile.Read(ref keepQuestions) &&
+                 (w is not OrbitFileManager.Views.Dialogs.BatchRenameDialog || Volatile.Read(ref closeRenameDialog)));
+        int Dialogs() { lock (dialogs) return dialogs.Count; }
+        int errorsBefore = DispatcherErrors;
+        ContextMenu? openMenu = null;
+
+        static void SetClipboardFiles(params string[] paths)
+        {
+            var list = new System.Collections.Specialized.StringCollection();
+            list.AddRange(paths);
+            Clipboard.SetFileDropList(list);
+        }
+        static string ClipboardText() { try { return Clipboard.ContainsText() ? Clipboard.GetText() : ""; } catch { return "(busy)"; } }
+        static Button ToolbarButton(ICommand command) => FindAll<Button>(Win).First(b => ReferenceEquals(b.Command, command));
+        static ListViewItem? Row(ListView lv, BrowserTabViewModel t, string name)
+        {
+            lv.UpdateLayout();
+            return Item(t, name) is { } item ? lv.ItemContainerGenerator.ContainerFromItem(item) as ListViewItem : null;
+        }
+        static async Task Open(BrowserTabViewModel t, string path)
+        {
+            await t.NavigateAsync(path);
+            for (int i = 0; i < 200 && t.IsLoading; i++) await Task.Delay(20);
+            await Settle(300);
+        }
+        // Selects one item and puts keyboard focus on its row; the settle clears the navigation-key note of an earlier press.
+        static async Task<ListViewItem> SelectAndFocus(ListView lv, BrowserTabViewModel t, string name)
+        {
+            t.UpdateSelection([Item(t, name)!]);
+            await Settle(200);
+            var row = Row(lv, t, name)!;
+            row.Focus();
+            await Settle(150);
+            return row;
+        }
+
+        try
+        {
+            if (Vm.IsDualPane) await Vm.ToggleDualPaneAsync();
+            if (!Vm.ShowSidebar) Vm.ShowSidebar = true;
+            if (Vm.MiniTreeMode) Vm.MiniTreeMode = false;
+            settings.Current.ConfirmRecycleBinDelete = true; // a Delete that reaches the list asks first (and is cancelled)
+            Win.Activate();
+            await Settle(300);
+            var tab = Vm.ActiveTab!;
+            tab.ViewMode = BrowserViewMode.Details;
+            var details = (ListView)LeftPane.FindName("DetailsListView");
+            Check(SetRepeatMethod is not null && Win.IsActive, $"setup: the window is active ({Win.IsActive}) and key repeats can be raised");
+
+            // K1. A toolbar button reached with Tab takes Enter: Back goes back, the selected folder is not opened.
+            await Open(tab, root);
+            await Open(tab, a);
+            var innerRow = await SelectAndFocus(details, tab, "inner");
+            var back = ToolbarButton(Vm.NavigateBackCommand);
+            PressChord(innerRow, Key.Tab); // raised, so WPF moves nothing: the window only notes a navigation key
+            back.Focus();                  // where a real Tab would have put focus
+            bool handled = PressChord(back, Key.Enter);
+            await WaitTabLoaded();
+            Check(!handled && PathsEq(tab.CurrentPath, root) && tab.CanGoForward,
+                $"K1: Enter on the Back button reached with Tab goes back ({tab.CurrentPath}; the window took the key: {handled})");
+
+            // K2. A button that only kept focus after a click does not take Enter: it still opens the list's selection.
+            await Open(tab, a);
+            await SelectAndFocus(details, tab, "inner");
+            back = ToolbarButton(Vm.NavigateBackCommand);
+            back.Focus(); // what a click on it leaves behind
+            PressChord(back, Key.Enter);
+            await WaitTabLoaded();
+            Check(PathsEq(tab.CurrentPath, inner), $"K2: Enter after a click on Back opens the selected folder ({tab.CurrentPath})");
+            await Open(tab, a);
+            await SelectAndFocus(details, tab, "inner");
+            SetClipboardFiles(clipFile);
+            int jobs = queue.Jobs.Count;
+            var paste = ToolbarButton(Vm.PasteCommand);
+            paste.Focus();
+            PressChord(paste, Key.Enter);
+            await WaitTabLoaded();
+            await Settle(300);
+            Check(queue.Jobs.Count == jobs && PathsEq(tab.CurrentPath, inner) && !File.Exists(Path.Combine(a, "clip.txt")),
+                $"K2: Enter after a click on Paste opens the selection and does not paste again (jobs {jobs} -> {queue.Jobs.Count}, at {tab.CurrentPath})");
+
+            // K3. Enter in the file list's menu runs the menu item, not the list's Open.
+            await Open(tab, a);
+            await SelectAndFocus(details, tab, "inner");
+            var menu = details.ContextMenu!;
+            menu.PlacementTarget = details;
+            menu.IsOpen = true;
+            openMenu = menu;
+            await Settle(300);
+            var copyPath = menu.Items.OfType<MenuItem>().First(m => Equals(m.Header, "Copy Full Path"));
+            try { Clipboard.SetText("before K3"); } catch { }
+            copyPath.Focus();
+            bool windowSawMenuKey = false;
+            KeyEventHandler sawKey = (_, _) => windowSawMenuKey = true;
+            Win.AddHandler(Keyboard.PreviewKeyDownEvent, sawKey, true);
+            PressChord(copyPath, Key.Enter);
+            Win.RemoveHandler(Keyboard.PreviewKeyDownEvent, sawKey);
+            Log($"K3: the main window's PreviewKeyDown {(windowSawMenuKey ? "sees" : "does not see")} keys in the file list's menu");
+            await Settle(500);
+            string clip = ClipboardText();
+            Check(PathsEq(clip.Trim(), inner) && PathsEq(tab.CurrentPath, a) && !menu.IsOpen,
+                $"K3: Enter in the file menu runs 'Copy Full Path' (clipboard '{clip}', tab at {tab.CurrentPath}, menu open {menu.IsOpen})");
+            menu.IsOpen = false;
+            openMenu = null;
+
+            // K4. Delete, Shift+Delete, F2, Ctrl+C and Ctrl+X in the folder tree do nothing to the list's selected file.
+            var tree = SidebarTree();
+            string driveRoot = Path.GetPathRoot(Environment.SystemDirectory)!;
+            var driveNode = Vm.FolderTreeRoots.First(n => PathsEq(n.FullPath, driveRoot));
+            await Open(tab, a);
+            await SelectAndFocus(details, tab, "file.txt");
+            var driveRow = await TreeContainer(tree, driveNode);
+            Check(driveRow is not null, $"setup: the row of {driveRoot} is in the folder tree");
+            if (driveRow is null) return;
+            driveRow.Focus();
+            await Settle(200);
+            try { Clipboard.SetText("before K4"); } catch { }
+            int dialogsBefore = Dialogs();
+            PressChord(driveRow, Key.Delete);
+            PressChord(driveRow, Key.Delete, ModifierKeys.Shift);
+            PressChord(driveRow, Key.F2);
+            PressChord(driveRow, Key.C, ModifierKeys.Control);
+            PressChord(driveRow, Key.X, ModifierKeys.Control);
+            await Settle(800);
+            clip = ClipboardText();
+            Check(Dialogs() == dialogsBefore && File.Exists(Path.Combine(a, "file.txt")) && clip == "before K4" && PathsEq(tab.CurrentPath, a),
+                $"K4: Delete, Shift+Delete, F2, Ctrl+C, Ctrl+X in the tree leave the list's file alone (dialogs {Dialogs() - dialogsBefore}, clipboard '{clip}')");
+
+            // K9. Ctrl+V in the tree on a folder the tab does not show pastes nothing and says why.
+            SetClipboardFiles(clipFile);
+            jobs = queue.Jobs.Count;
+            driveRow.Focus();
+            PressChord(driveRow, Key.V, ModifierKeys.Control);
+            await Settle(600);
+            Check(queue.Jobs.Count == jobs && !File.Exists(Path.Combine(a, "clip.txt")) && Vm.StatusMessage.StartsWith("Nothing pasted", StringComparison.Ordinal),
+                $"K9: Ctrl+V in the tree on another folder than the tab's pastes nothing (jobs {jobs} -> {queue.Jobs.Count}, '{Vm.StatusMessage}')");
+
+            // K9b. The "Loading..." row a folder shows while its subfolders are read is no folder (Enter on it opens
+            // nothing): Ctrl+V on it says to open a folder first, not to press Enter on it. The row is put in by hand, as
+            // a folder on a slow share shows it.
+            bool driveWasExpanded = driveNode.IsExpanded;
+            driveNode.IsExpanded = true;
+            await WaitFor(() => driveNode.ChildrenLoaded, 6000);
+            var loadingNode = (FolderTreeNodeViewModel)Activator.CreateInstance(typeof(FolderTreeNodeViewModel), nonPublic: true)!;
+            driveNode.Children.Insert(0, loadingNode);
+            var loadingRow = await TreeContainer(tree, loadingNode);
+            Check(loadingRow is not null && string.IsNullOrEmpty(loadingNode.FullPath), $"setup: the row '{loadingNode.Name}' is in the folder tree under {driveRoot}");
+            if (loadingRow is not null)
+            {
+                loadingRow.Focus();
+                await Settle(200);
+                jobs = queue.Jobs.Count;
+                Vm.StatusMessage = "before K9b";
+                PressChord(loadingRow, Key.V, ModifierKeys.Control);
+                await Settle(500);
+                string loadingPasteMessage = Vm.StatusMessage;
+                Check(queue.Jobs.Count == jobs && loadingPasteMessage == "Nothing pasted. Open a folder first, then paste.",
+                    $"K9: Ctrl+V on the tree's '{loadingNode.Name}' row pastes nothing and says to open a folder first (jobs {jobs} -> {queue.Jobs.Count}, '{loadingPasteMessage}')");
+            }
+            driveNode.Children.Remove(loadingNode);
+            driveNode.IsExpanded = driveWasExpanded;
+            await Settle(300);
+
+            // K5. Enter on a tree row opens that folder, not the list's selection.
+            await SelectAndFocus(details, tab, "inner");
+            driveRow = (await TreeContainer(tree, driveNode))!;
+            driveRow.Focus();
+            await Settle(200);
+            PressChord(driveRow, Key.Enter);
+            await WaitTabLoaded();
+            Check(PathsEq(tab.CurrentPath, driveRoot), $"K5: Enter on the tree row of {driveRoot} opens it ({tab.CurrentPath})");
+
+            // K10. A keyboard user's trip through a menu: Tab to Tools, Enter opens its menu, Escape closes it, and Enter on
+            // Tools still belongs to the button (it opens the menu again instead of the list's selection).
+            await Open(tab, a);
+            innerRow = await SelectAndFocus(details, tab, "inner");
+            var tools = (Button)Win.FindName("ToolsMenuButton");
+            var toolsMenu = tools.ContextMenu!;
+            PressChord(innerRow, Key.Tab);
+            tools.Focus();
+            PressChord(tools, Key.Enter);
+            await Settle(300);
+            Check(toolsMenu.IsOpen && PathsEq(tab.CurrentPath, a),
+                $"K10: Enter on Tools reached with Tab opens its menu (open {toolsMenu.IsOpen}, tab at {tab.CurrentPath})");
+            bool menuTookFocus = toolsMenu.IsOpen && toolsMenu.IsKeyboardFocusWithin;
+            toolsMenu.IsOpen = false; // what Escape does
+            await Settle(300);
+            if (!menuTookFocus || !tools.IsKeyboardFocused)
+            {
+                Log($"SKIP K10: the Tools menu did not take keyboard focus and give it back (took {menuTookFocus}, back on Tools {tools.IsKeyboardFocused})");
+            }
+            else
+            {
+                PressChord(tools, Key.Enter);
+                await Settle(300);
+                Check(toolsMenu.IsOpen && PathsEq(tab.CurrentPath, a),
+                    $"K10: after the menu closed, Enter on Tools opens it again (open {toolsMenu.IsOpen}, tab at {tab.CurrentPath})");
+                toolsMenu.IsOpen = false;
+                await Settle(200);
+            }
+
+            // K7. Holding Ctrl+V pastes once (the auto-repeats are swallowed).
+            await Open(tab, pasteDir);
+            var oneRow = await SelectAndFocus(details, tab, "one.txt");
+            await Vm.CopySelectedAsync();
+            queue.ConflictResolver = _ =>
+            {
+                Interlocked.Increment(ref resolverCalls);
+                return Task.FromResult(new ConflictDecision(ConflictResolution.Skip, ApplyToAll: true));
+            };
+            jobs = queue.Jobs.Count;
+            PressChord(oneRow, Key.V, ModifierKeys.Control);
+            PressChord(oneRow, Key.V, ModifierKeys.Control, repeat: true);
+            PressChord(oneRow, Key.V, ModifierKeys.Control, repeat: true);
+            await WaitFor(() => queue.Jobs.Count > jobs && queue.Jobs.Skip(jobs).All(j => !j.IsActive), 6000);
+            await Settle(800);
+            var made = Directory.GetFiles(pasteDir).Select(Path.GetFileName).ToList();
+            Check(queue.Jobs.Count == jobs + 1 && made.Count == 2 && resolverCalls == 0,
+                $"K7: holding Ctrl+V pastes once ({queue.Jobs.Count - jobs} job(s), files: {string.Join(", ", made)}, conflicts asked {resolverCalls})");
+            queue.ConflictResolver = originalResolver;
+
+            // K8. A second Ctrl+Z while the undo runs is refused, and so is Batch Rename; the undo runs once, without errors.
+            await Open(tab, undoDir);
+            tab.UpdateSelection(tab.DisplayedItems.ToList());
+            await Settle(200);
+            _ = Application.Current.Dispatcher.BeginInvoke(() => { _ = Vm.OpenBatchRenameAsync(); });
+            OrbitFileManager.Views.Dialogs.BatchRenameDialog? dlg = null;
+            await WaitFor(() => (dlg = Application.Current.Windows.OfType<OrbitFileManager.Views.Dialogs.BatchRenameDialog>().FirstOrDefault(w => w.IsLoaded)) is not null, 4000);
+            Check(dlg is not null, "setup: batch rename dialog opened");
+            if (dlg is null) return;
+            await Settle(300);
+            ((TextBox)dlg.FindName("PrefixBox")).Text = "u_";
+            await Settle(400);
+            ((Button)dlg.FindName("ApplyBtn")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            bool renamed = await WaitFor(() => Item(tab, "u_f000.txt") is not null && Vm.CanUndoBatchRename && !tab.IsLoading, 20000);
+            await Settle(300);
+            Check(renamed, $"setup: {UndoCount} files batch renamed ('{Vm.StatusMessage}')");
+            Volatile.Write(ref closeRenameDialog, true);
+
+            var uRow = await SelectAndFocus(details, tab, "u_f000.txt");
+            int dialogsBeforeUndo = Dialogs();
+            PressChord(uRow, Key.Z, ModifierKeys.Control);
+            bool undoRunning = Vm.UndoLastBatchRenameCommand.IsRunning;
+            PressChord(uRow, Key.Z, ModifierKeys.Control);
+            string secondStatus = Vm.StatusMessage;
+            Vm.StatusMessage = string.Empty;
+            Task batchDuringUndo = Vm.OpenBatchRenameAsync(); // a dialog it opened would be cancelled and counted
+            string batchStatus = Vm.StatusMessage;
+            Check(undoRunning && secondStatus == MainViewModel.UndoStillRunningMessage,
+                $"K8: a second Ctrl+Z while the undo runs is refused (running {undoRunning}, '{secondStatus}')");
+            Check(batchDuringUndo.IsCompleted && batchStatus == MainViewModel.UndoStillRunningMessage && Dialogs() == dialogsBeforeUndo,
+                $"K8: Batch Rename while the undo runs is refused ('{batchStatus}', dialogs {Dialogs() - dialogsBeforeUndo})");
+            bool undone = await WaitFor(() => !Vm.UndoLastBatchRenameCommand.IsRunning && Item(tab, "f000.txt") is not null && !tab.IsLoading, 20000);
+            await Settle(400);
+            var names = Directory.GetFiles(undoDir).Select(Path.GetFileName).ToList();
+            int restored = names.Count(n => n!.StartsWith('f'));
+            Check(undone && Dialogs() == dialogsBeforeUndo && restored == UndoCount && names.Count == UndoCount &&
+                  Vm.StatusMessage.StartsWith("Undid batch rename", StringComparison.Ordinal),
+                $"K8: the undo ran once and gave every name back, no error ({restored} of {UndoCount}, dialogs {Dialogs() - dialogsBeforeUndo}, '{Vm.StatusMessage}')");
+            uRow = await SelectAndFocus(details, tab, "f000.txt");
+            handled = PressChord(uRow, Key.Z, ModifierKeys.Control);
+            Check(handled && Vm.StatusMessage == "Nothing to undo." && Dialogs() == dialogsBeforeUndo,
+                $"K8: Ctrl+Z with nothing to undo says so ('{Vm.StatusMessage}')");
+
+            // K13. Ctrl+M runs the Batch Rename command, as the toolbar button and the menus do. After Apply the batch rename
+            // reloads its folder, and until then the list shows the old names: a second Ctrl+M opened the dialog on them,
+            // and its Apply failed ('Could not find file'). The button and menu items now stay off until that reload is
+            // done, and Ctrl+M is refused with a reason. The second press goes in as soon as the dialog has closed.
+            var shortcuts = VmField<OrbitFileManager.Services.Settings.ShortcutService>("_shortcutService");
+            (ModifierKeys Mods, Key Key) Shortcut(OrbitFileManager.Services.Settings.OrbitShortcutAction action)
+            {
+                var binding = shortcuts.GetAllBindings().First(entry => entry.Action == action);
+                return (binding.Modifiers, binding.Key);
+            }
+            static List<OrbitFileManager.Views.Dialogs.BatchRenameDialog> RenameDialogs() =>
+                Application.Current.Windows.OfType<OrbitFileManager.Views.Dialogs.BatchRenameDialog>().Where(w => w.IsLoaded && w.IsVisible).ToList();
+            Volatile.Write(ref closeRenameDialog, false); // answered here
+            var (mMods, mKey) = Shortcut(OrbitFileManager.Services.Settings.OrbitShortcutAction.BatchRename);
+            var mRow = await SelectAndFocus(details, tab, "f000.txt");
+            tab.UpdateSelection(tab.DisplayedItems.ToList());
+            await Settle(200);
+            int dialogsBeforeM = Dialogs();
+            bool firstMReturned = false, secondMPressed = false, secondMReturned = false, runningAtSecondM = false, offAtSecondM = false;
+            string secondMStatus = "";
+            _ = Application.Current.Dispatcher.BeginInvoke(() =>
+            {
+                PressChord(mRow, mKey, mMods); // returns once the dialog has closed and the reload has started
+                firstMReturned = true;
+            });
+            var mDlg = await WaitFor(() => RenameDialogs().Count > 0, 4000) ? RenameDialogs()[0] : null;
+            Check(mDlg is not null, $"setup: {OrbitFileManager.Services.Settings.ShortcutService.FormatGesture(mMods, mKey)} opened Batch Rename");
+            if (mDlg is null) return;
+            ((TextBox)mDlg.FindName("PrefixBox")).Text = "m_";
+            var mApply = (Button)mDlg.FindName("ApplyBtn");
+            var mSummary = (TextBlock)mDlg.FindName("PlanSummaryText");
+            Check(await WaitFor(() => mApply.IsEnabled && mSummary.Text.StartsWith($"{UndoCount} of", StringComparison.Ordinal), 4000),
+                $"setup: Batch Rename plans {UndoCount} files ('{mSummary.Text}')");
+            List<OrbitFileManager.Views.Dialogs.BatchRenameDialog> MoreRenameDialogs() => RenameDialogs().Where(w => !ReferenceEquals(w, mDlg)).ToList();
+            void SecondM()
+            {
+                if (!firstMReturned)
+                {
+                    // The dialog's modal loop is still unwinding inside the first press: go again behind it.
+                    _ = Application.Current.Dispatcher.BeginInvoke(SecondM);
+                    return;
+                }
+                runningAtSecondM = Vm.OpenBatchRenameCommand.IsRunning;
+                offAtSecondM = !Vm.OpenBatchRenameCommand.CanExecute(null);
+                Vm.StatusMessage = string.Empty;
+                secondMPressed = true;
+                PressChord(mRow, mKey, mMods); // a dialog this opens holds the call until it closes
+                secondMStatus = Vm.StatusMessage;
+                secondMReturned = true;
+            }
+            mDlg.Closed += (_, _) => Application.Current.Dispatcher.BeginInvoke(SecondM);
+            mApply.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => secondMReturned || (secondMPressed && MoreRenameDialogs().Count > 0), 30000);
+            int secondMDialogs = MoreRenameDialogs().Count;
+            foreach (var extra in Enumerable.Reverse(MoreRenameDialogs()))
+            {
+                try { extra.DialogResult = false; } catch (InvalidOperationException) { extra.Close(); }
+            }
+            bool mDone = await WaitFor(() => firstMReturned && secondMReturned && !Vm.OpenBatchRenameCommand.IsRunning &&
+                                             Item(tab, "m_f000.txt") is not null && !tab.IsLoading, 20000);
+            await Settle(300);
+            int mRenamed = Directory.GetFiles(undoDir).Count(f => Path.GetFileName(f).StartsWith("m_f", StringComparison.Ordinal));
+            Check(runningAtSecondM && offAtSecondM,
+                $"K13: a batch rename started with Ctrl+M keeps the Batch Rename button and menu items off until its folder has reloaded (running {runningAtSecondM}, off {offAtSecondM})");
+            Check(secondMPressed && secondMDialogs == 0 && secondMStatus == "The last batch rename is still finishing.",
+                $"K13: a second Ctrl+M during that reload is refused and says why (dialogs opened {secondMDialogs}, '{secondMStatus}')");
+            Check(mDone && mRenamed == UndoCount && Dialogs() == dialogsBeforeM && Vm.StatusMessage.StartsWith("Batch renamed", StringComparison.Ordinal),
+                $"K13: the batch rename itself finished: every file renamed once, no error ({mRenamed} of {UndoCount}, dialogs {Dialogs() - dialogsBeforeM}, '{Vm.StatusMessage}')");
+            Volatile.Write(ref closeRenameDialog, true);
+
+            // K14. The tool shortcuts run their commands too: while a tool runs (checking the folder, its window, what
+            // follows) its menu items are off and its shortcut is refused with a reason. A real second press lands while
+            // the folder is checked (seconds on an offline share); here it is raised while the tool's window is open, when
+            // its command surely runs. Each press used to open one more window.
+            Volatile.Write(ref keepQuestions, true); // the tools' windows stay open until this check closes them
+            var toolRow = await SelectAndFocus(details, tab, "m_f000.txt"); // the checksum tool needs a selected file
+            async Task ToolShortcutRunsOnce<TDialog>(OrbitFileManager.Services.Settings.OrbitShortcutAction action,
+                CommunityToolkit.Mvvm.Input.IAsyncRelayCommand command, string refusal) where TDialog : Window
+            {
+                var (mods, key) = Shortcut(action);
+                static List<TDialog> ToolWindows() => Application.Current.Windows.OfType<TDialog>().Where(w => w.IsLoaded && w.IsVisible).ToList();
+                bool firstReturned = false, secondReturned = false;
+                string status = "";
+                _ = Application.Current.Dispatcher.BeginInvoke(() => { PressChord(toolRow, key, mods); firstReturned = true; });
+                bool opened = await WaitFor(() => ToolWindows().Count > 0, 8000);
+                bool running = command.IsRunning && !command.CanExecute(null);
+                if (opened)
+                {
+                    Vm.StatusMessage = string.Empty;
+                    _ = Application.Current.Dispatcher.BeginInvoke(() => { PressChord(toolRow, key, mods); status = Vm.StatusMessage; secondReturned = true; });
+                    await WaitFor(() => ToolWindows().Count > 1, 2000); // a second window comes after its own folder check
+                }
+                int windows = ToolWindows().Count;
+                foreach (var w in Enumerable.Reverse(ToolWindows()))
+                {
+                    try { w.DialogResult = false; } catch (InvalidOperationException) { w.Close(); }
+                }
+                bool ended = await WaitFor(() => firstReturned && (secondReturned || !opened) && !command.IsRunning && ToolWindows().Count == 0, 8000);
+                Check(opened && running && windows == 1 && status == refusal && ended,
+                    $"K14: {OrbitFileManager.Services.Settings.ShortcutService.FormatGesture(mods, key)} ({action}) runs once: its menu items are off while it runs ({running}), a second press opens no second window ({windows}) and says why ('{status}'), all closed {ended}");
+            }
+            await ToolShortcutRunsOnce<OrbitFileManager.Views.Dialogs.AdvancedSearchDialog>(
+                OrbitFileManager.Services.Settings.OrbitShortcutAction.AdvancedSearch, Vm.OpenAdvancedSearchCommand, "Advanced Search is still opening.");
+            await ToolShortcutRunsOnce<OrbitFileManager.Views.Dialogs.DuplicateFinderDialog>(
+                OrbitFileManager.Services.Settings.OrbitShortcutAction.DuplicateFinder, Vm.OpenDuplicateFinderCommand, "The Duplicate File Finder is still running.");
+            await ToolShortcutRunsOnce<OrbitFileManager.Views.Dialogs.FolderSizeDialog>(
+                OrbitFileManager.Services.Settings.OrbitShortcutAction.FolderSizeAnalyzer, Vm.OpenFolderSizeAnalyzerCommand, "The Folder Size Analyzer is still running.");
+            await ToolShortcutRunsOnce<OrbitFileManager.Views.Dialogs.ChecksumDialog>(
+                OrbitFileManager.Services.Settings.OrbitShortcutAction.CalculateChecksums, Vm.OpenChecksumToolCommand, "The checksum calculator is still running.");
+            Volatile.Write(ref keepQuestions, false);
+            Win.Activate();
+            await Settle(300);
+
+            // K11. Enter held on a toolbar button reached with Tab clicks it once: a button clicks on every Enter it gets,
+            // so Paste pasted on every repeat, and the repeats went on into the question Delete asks and answered it.
+            await Open(tab, holdDir);
+            var twoRow = await SelectAndFocus(details, tab, "two.txt");
+            await Vm.CopySelectedAsync();
+            int heldConflicts = 0;
+            queue.ConflictResolver = _ =>
+            {
+                Interlocked.Increment(ref heldConflicts);
+                return Task.FromResult(new ConflictDecision(ConflictResolution.Skip, ApplyToAll: true));
+            };
+            jobs = queue.Jobs.Count;
+            paste = ToolbarButton(Vm.PasteCommand);
+            PressChord(twoRow, Key.Tab);
+            paste.Focus();
+            bool pasteTook = !PressChord(paste, Key.Enter);
+            bool heldTaken1 = PressChord(paste, Key.Enter, repeat: true);
+            bool heldTaken2 = PressChord(paste, Key.Enter, repeat: true);
+            await WaitFor(() => queue.Jobs.Count > jobs && queue.Jobs.Skip(jobs).All(j => !j.IsActive), 6000);
+            await Settle(800);
+            made = Directory.GetFiles(holdDir).Select(Path.GetFileName).ToList();
+            Check(pasteTook && heldTaken1 && heldTaken2 && queue.Jobs.Count == jobs + 1 && made.Count == 2 && heldConflicts == 0,
+                $"K11: Enter held on toolbar Paste reached with Tab pastes once (the button took the first press {pasteTook}, the window the repeats {heldTaken1}/{heldTaken2}; {queue.Jobs.Count - jobs} job(s), files: {string.Join(", ", made)})");
+            queue.ConflictResolver = originalResolver;
+
+            Volatile.Write(ref keepQuestions, true);
+            twoRow = await SelectAndFocus(details, tab, "two.txt");
+            var deleteButton = ToolbarButton(Vm.DeleteToRecycleBinCommand);
+            PressChord(twoRow, Key.Tab);
+            deleteButton.Focus();
+            SendKey(Key.Enter, up: true); // no key held yet
+            // Enter goes down on the button. The click asks first in a modal dialog, which would hold this script inside
+            // the call; Enter stays down (held) from here on.
+            _ = Application.Current.Dispatcher.BeginInvoke(() => SendKey(Key.Enter));
+            var question = await OpenedDialog<OrbitFileManager.Views.Dialogs.ConfirmActionDialog>();
+            Check(question is not null, "setup: Enter on toolbar Delete reached with Tab asks first");
+            if (question is not null)
+            {
+                bool repeatTaken1 = SendKey(Key.Enter); // the auto-repeats of the held Enter land in the question
+                bool repeatTaken2 = SendKey(Key.Enter);
+                await Settle(400);
+                bool stillAsking = question.IsVisible;
+                Check(stillAsking && repeatTaken1 && repeatTaken2 && File.Exists(two),
+                    $"K11: the repeats of that Enter do not answer the question Delete asks (open {stillAsking}, repeats taken {repeatTaken1}/{repeatTaken2}, file kept {File.Exists(two)})");
+                if (stillAsking) question.DialogResult = false; // Enter is still held
+                await Settle(400);
+            }
+
+            // The same for the questions the app asks through its dialog service; a new press of Enter answers each.
+            var dialogService = VmField<OrbitFileManager.Services.IUserDialogService>("_dialogService");
+            async Task HeldEnterLeavesOpen<TDialog>(string name, Func<Task<object?>> ask, object? defaultAnswer) where TDialog : Window
+            {
+                object? answer = null;
+                bool answered = false;
+                _ = Application.Current.Dispatcher.BeginInvoke(async () => { answer = await ask(); answered = true; });
+                var asking = await OpenedDialog<TDialog>();
+                if (asking is null)
+                {
+                    Check(false, $"setup: the {name} opened");
+                    return;
+                }
+                bool repeatTaken = SendKey(Key.Enter); // Enter, held since before the dialog opened, repeats into it
+                await Settle(300);
+                bool open = asking.IsVisible && !answered;
+                SendKey(Key.Enter, up: true);
+                if (open)
+                    SendKey(Key.Enter); // a new press, held on into the next question
+                bool closed = await WaitFor(() => answered, 3000);
+                Check(open && repeatTaken && closed && Equals(answer, defaultAnswer),
+                    $"K11: a held Enter leaves the {name} open ({open}, repeat taken {repeatTaken}); a new press presses its default button ({closed}, '{answer}')");
+                if (!closed)
+                {
+                    try { asking.DialogResult = false; } catch (InvalidOperationException) { asking.Close(); }
+                    await WaitFor(() => answered, 3000);
+                }
+            }
+            await HeldEnterLeavesOpen<OrbitFileManager.Views.Dialogs.ConfirmActionDialog>("question",
+                () => Task.FromResult<object?>(dialogService.ConfirmAction("K11", "A held Enter must not answer this.", "Confirm")), true);
+            await HeldEnterLeavesOpen<OrbitFileManager.Views.Dialogs.TextPromptDialog>("name prompt",
+                () => Task.FromResult<object?>(dialogService.PromptTextInput("K11", "Name", "held")), "held");
+            await HeldEnterLeavesOpen<OrbitFileManager.Views.Dialogs.ConflictResolutionDialog>("name clash prompt",
+                async () => (await dialogService.ResolveConflictAsync(new FileConflictContext(clipFile, two, false, 1, DateTime.Now, 1, DateTime.Now))).Resolution,
+                ConflictResolution.KeepBoth);
+            SendKey(Key.Enter, up: true);
+            Volatile.Write(ref keepQuestions, false);
+
+            // K12. Enter on a tree row whose folder is still being opened does not open it again. Arrow keys open a row at
+            // once and the user then presses Enter: that started a slow share's listing over, and a locked tab got a
+            // second new tab. Read from the window: the open the tree started last.
+            var treeOpenField = typeof(MainWindow).GetField("_treeOpen", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+            Task TreeOpen() => (Task)((System.Runtime.CompilerServices.ITuple)treeOpenField.GetValue(Win)!)[2]!; // (tab, path, open, ...)
+            var markTreeSelectionByUser = typeof(MainWindow).GetMethod("MarkTreeSelectionByUser", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+            void ArrowOnto(TreeViewItem row)
+            {
+                row.IsSelected = false;
+                markTreeSelectionByUser.Invoke(Win, null);
+                row.IsSelected = true; // what Down does: the tree selects the row and opens its folder at once
+            }
+            async Task DropExtraTabs()
+            {
+                foreach (var extra in Vm.LeftPane.Tabs.Where(t => !ReferenceEquals(t, tab)).ToList()) Vm.LeftPane.CloseTab(extra);
+                Vm.LeftPane.ActiveTab = tab;
+                await Settle(300);
+            }
+            await Open(tab, a);
+            driveRow = (await TreeContainer(tree, driveNode))!;
+            driveRow.Focus();
+            await Settle(200);
+            Task lastTreeOpen = TreeOpen();
+            Task<bool> listing = tab.NavigateAsync(driveRoot); // an open of that folder, already listing it
+            PressChord(driveRow, Key.Enter);
+            bool openedAgain = !ReferenceEquals(TreeOpen(), lastTreeOpen);
+            bool listed = await listing;
+            await TreeOpen();
+            await WaitTabLoaded();
+            Check(driveRow.IsKeyboardFocused && !openedAgain && listed && PathsEq(tab.CurrentPath, driveRoot),
+                $"K12: Enter on the tree row of the folder the tab is listing does not open it again (again {openedAgain}, the listing finished {listed}, at {tab.CurrentPath})");
+
+            await Open(tab, a);
+            tab.LockedRootPath = a;
+            tab.IsLocked = true;
+            int tabsBefore = Vm.LeftPane.Tabs.Count;
+            driveRow = (await TreeContainer(tree, driveNode))!;
+            driveRow.Focus();
+            await Settle(200);
+            ArrowOnto(driveRow);
+            Task arrowOpen = TreeOpen();
+            bool arrowOpening = !arrowOpen.IsCompleted;
+            PressChord(driveRow, Key.Enter);
+            Task enterOpen = TreeOpen();
+            await arrowOpen;
+            await enterOpen;
+            await WaitFor(() => Vm.ActiveTab is { IsLoading: false } t && PathsEq(t.CurrentPath, driveRoot), 6000);
+            await Settle(300);
+            int newTabs = Vm.LeftPane.Tabs.Count - tabsBefore;
+            Check(arrowOpening && ReferenceEquals(enterOpen, arrowOpen) && newTabs == 1 && PathsEq(Vm.ActiveTab?.CurrentPath, driveRoot),
+                $"K12: Enter right after an arrow key opened a row (still checking the path) in a locked tab gives one new tab ({newTabs}; the arrow's open running {arrowOpening}, Enter opened again {!ReferenceEquals(enterOpen, arrowOpen)})");
+            await DropExtraTabs();
+
+            // K12e. Another open that lands in the tab while the row's open still checks the path (an earlier row's open,
+            // Backspace, a favorite) does not end the hold: Enter on the row still gives the locked tab one new tab.
+            await Open(tab, a);
+            tabsBefore = Vm.LeftPane.Tabs.Count;
+            driveRow = (await TreeContainer(tree, driveNode))!;
+            driveRow.Focus();
+            await Settle(200);
+            ArrowOnto(driveRow);
+            arrowOpen = TreeOpen();
+            arrowOpening = !arrowOpen.IsCompleted;
+            Task<bool> otherOpen = tab.NavigateAsync(inner); // reaches the tab at once, before the row's check is over
+            bool otherLanded = tab.IsOpening(inner);
+            PressChord(driveRow, Key.Enter);
+            enterOpen = TreeOpen();
+            await otherOpen;
+            await arrowOpen;
+            await enterOpen;
+            await WaitFor(() => Vm.ActiveTab is { IsLoading: false } t && !ReferenceEquals(t, tab) && PathsEq(t.CurrentPath, driveRoot), 6000);
+            await Settle(300);
+            newTabs = Vm.LeftPane.Tabs.Count - tabsBefore;
+            Check(arrowOpening && otherLanded && ReferenceEquals(enterOpen, arrowOpen) && newTabs == 1 && PathsEq(Vm.ActiveTab?.CurrentPath, driveRoot),
+                $"K12: Enter on a row whose open still checks the path, after another open reached the locked tab, gives one new tab ({newTabs}; the row's open running {arrowOpening}, the other open listing {otherLanded}, Enter opened again {!ReferenceEquals(enterOpen, arrowOpen)})");
+            await DropExtraTabs();
+
+            // K12f. Once the row's open has reached a new tab (the locked tab's), the locked tab no longer holds Enter on
+            // the row: the user closes that new tab while it still lists the folder (a share that does not answer keeps
+            // the open unfinished), and Enter on the row, still highlighted, opens it again. The new tab is closed by
+            // work queued when it is added, so before its listing can end.
+            await Open(tab, a);
+            tabsBefore = Vm.LeftPane.Tabs.Count;
+            TreeViewItem lockedTabRow = (await TreeContainer(tree, driveNode))!;
+            lockedTabRow.Focus();
+            await Settle(200);
+            BrowserTabViewModel lockedTab = tab;
+            BrowserTabViewModel? spawned = null;
+            bool spawnedListing = false, firstOpenRunning = false, openedAgain2 = false;
+            var closedAndPressed = new TaskCompletionSource();
+            void CloseSpawnedThenEnter(object? _, System.Collections.Specialized.NotifyCollectionChangedEventArgs e)
+            {
+                if (spawned is not null || e.Action != System.Collections.Specialized.NotifyCollectionChangedAction.Add)
+                    return;
+                var newTab = (BrowserTabViewModel)e.NewItems![0]!;
+                spawned = newTab;
+                // Runs before anything at Normal priority, the end of the new tab's listing included.
+                _ = Application.Current.Dispatcher.InvokeAsync(() =>
+                {
+                    Task first = TreeOpen();
+                    spawnedListing = newTab.IsOpening(driveRoot);
+                    Vm.LeftPane.CloseTab(newTab);
+                    Vm.LeftPane.ActiveTab = lockedTab;
+                    firstOpenRunning = !first.IsCompleted;
+                    PressChord(lockedTabRow, Key.Enter);
+                    openedAgain2 = !ReferenceEquals(TreeOpen(), first);
+                    closedAndPressed.TrySetResult();
+                }, DispatcherPriority.Send);
+            }
+            Vm.LeftPane.Tabs.CollectionChanged += CloseSpawnedThenEnter;
+            try
+            {
+                ArrowOnto(lockedTabRow);
+                arrowOpen = TreeOpen();
+                await Task.WhenAny(closedAndPressed.Task, Task.Delay(8000));
+            }
+            finally
+            {
+                Vm.LeftPane.Tabs.CollectionChanged -= CloseSpawnedThenEnter;
+            }
+            await arrowOpen;
+            await TreeOpen();
+            await WaitFor(() => Vm.ActiveTab is { IsLoading: false } t && !ReferenceEquals(t, tab) && PathsEq(t.CurrentPath, driveRoot), 6000);
+            await Settle(300);
+            newTabs = Vm.LeftPane.Tabs.Count - tabsBefore;
+            Check(closedAndPressed.Task.IsCompleted && spawnedListing && firstOpenRunning && openedAgain2 && newTabs == 1 &&
+                  !ReferenceEquals(Vm.ActiveTab, spawned) && PathsEq(Vm.ActiveTab?.CurrentPath, driveRoot),
+                $"K12: Enter on the row in the locked tab, after the new tab its open made was closed while listing, opens it again (opened again {openedAgain2}, first open running {firstOpenRunning}, new tab was listing {spawnedListing}, new tabs {newTabs})");
+            tab.IsLocked = false;
+            tab.LockedRootPath = null;
+            await DropExtraTabs();
+
+            // K12c. The tree's open of a row holds Enter on that row only while it checks the path. Once it has reached the
+            // tab and the tab has opened another folder, that open is over even if its cancelled listing is still stuck on
+            // a share that does not answer (its task stays unfinished): Enter opens the row again. The stuck open is put
+            // in by hand, as OpenFromTree records it.
+            await Open(tab, a);
+            driveRow = (await TreeContainer(tree, driveNode))!;
+            driveRow.Focus();
+            await Settle(200);
+            var stuckOpen = new TaskCompletionSource();
+            var stuckOpenChecked = new TaskCompletionSource();
+            treeOpenField.SetValue(Win, (tab, driveRoot, stuckOpen.Task, stuckOpenChecked.Task));
+            PressChord(driveRow, Key.Enter);
+            await Settle(300);
+            bool heldWhileChecking = ReferenceEquals(TreeOpen(), stuckOpen.Task) && PathsEq(tab.CurrentPath, a);
+            stuckOpenChecked.SetResult(); // the path is checked: the open reaches the tab, and its listing gets stuck
+            await Open(tab, inner); // the user moves on in the tab (Backspace, a double-click, a favorite)
+            driveRow = (await TreeContainer(tree, driveNode))!;
+            driveRow.Focus();
+            await Settle(200);
+            PressChord(driveRow, Key.Enter);
+            bool openedAfterMove = !ReferenceEquals(TreeOpen(), stuckOpen.Task);
+            stuckOpen.SetResult(); // the share answers at last; done before the wait below, which would wait for it otherwise
+            await TreeOpen();
+            await WaitTabLoaded();
+            Check(heldWhileChecking && openedAfterMove && PathsEq(tab.CurrentPath, driveRoot),
+                $"K12: Enter on a tree row whose earlier open the tab has moved on from opens it again, though that open is still stuck (held while checking {heldWhileChecking}, opened after the move {openedAfterMove}, at {tab.CurrentPath})");
+
+            // K12d. A search tab rooted at the folder of a tree row shows its results, not the folder: Ctrl+V on the row
+            // pastes nothing and says why, and Enter on the row opens the folder in that tab.
+            var searchTab = Vm.LeftPane.CreateTabInstance();
+            searchTab.InitializeAsSearchTab("K12", driveRoot);
+            Vm.LeftPane.Tabs.Add(searchTab);
+            Vm.LeftPane.ActiveTab = searchTab;
+            await Settle(300);
+            int tabsWithSearch = Vm.LeftPane.Tabs.Count;
+            driveRow = (await TreeContainer(tree, driveNode))!;
+            driveRow.Focus();
+            await Settle(200);
+            SetClipboardFiles(clipFile);
+            jobs = queue.Jobs.Count;
+            Vm.StatusMessage = "before K12d";
+            PressChord(driveRow, Key.V, ModifierKeys.Control);
+            await Settle(500);
+            string pasteMessage = Vm.StatusMessage;
+            Check(queue.Jobs.Count == jobs && pasteMessage.StartsWith("Nothing pasted", StringComparison.Ordinal),
+                $"K12: Ctrl+V on the tree row of the folder a search tab is rooted at pastes nothing and says why (jobs {jobs} -> {queue.Jobs.Count}, '{pasteMessage}')");
+            // The results' quick filter is not the folder's: the open clears it and starts the folder at the top left
+            // (FolderNavigated), as any other folder opened. It was taken for a reload of the folder on screen.
+            searchTab.QuickFilterText = "k12d-matches-nothing";
+            int searchTabNavigated = 0;
+            void CountSearchTabNavigated(bool _) => searchTabNavigated++;
+            searchTab.FolderNavigated += CountSearchTabNavigated;
+            PressChord(driveRow, Key.Enter);
+            await TreeOpen();
+            await WaitFor(() => !searchTab.IsSearchTab && !searchTab.IsLoading, 6000);
+            await Settle(300);
+            searchTab.FolderNavigated -= CountSearchTabNavigated;
+            Check(ReferenceEquals(Vm.ActiveTab, searchTab) && !searchTab.IsSearchTab && PathsEq(searchTab.CurrentPath, driveRoot) &&
+                  searchTab.DisplayedItems.Count > 0 && Vm.LeftPane.Tabs.Count == tabsWithSearch,
+                $"K12: Enter on the tree row of the folder a search tab is rooted at opens the folder in that tab (search {searchTab.IsSearchTab}, at {searchTab.CurrentPath}, rows {searchTab.DisplayedItems.Count}, tabs {tabsWithSearch} -> {Vm.LeftPane.Tabs.Count})");
+            Check(searchTab.QuickFilterText.Length == 0 && searchTabNavigated == 1,
+                $"K12: that open clears the results' quick filter and starts the folder at the top left (filter '{searchTab.QuickFilterText}', FolderNavigated x{searchTabNavigated})");
+            Vm.LeftPane.CloseTab(searchTab);
+            Vm.LeftPane.ActiveTab = tab;
+            await Settle(300);
+
+            // K12g. An open from the results that fails (a result folder deleted since the search, a mistyped path) resets
+            // IsSearchTab, but the results stay on screen and the tab at its scope folder: Ctrl+V on that folder's tree row
+            // still pastes nothing and says why, and Enter on the row opens the folder. Enter did nothing: the tab was
+            // taken to show the folder. The clipboard holds no files, so a paste let through would only say so.
+            var failedSearchTab = Vm.LeftPane.CreateTabInstance();
+            failedSearchTab.InitializeAsSearchTab("K12g", driveRoot);
+            Vm.LeftPane.Tabs.Add(failedSearchTab);
+            Vm.LeftPane.ActiveTab = failedSearchTab;
+            await Settle(300);
+            bool failedOpen = await failedSearchTab.NavigateAsync(Path.Combine(a, "k12g-deleted-since-the-search"));
+            Check(!failedOpen && !failedSearchTab.IsSearchTab && failedSearchTab.ShowsSearchResults && !failedSearchTab.IsUnavailable &&
+                  PathsEq(failedSearchTab.CurrentPath, driveRoot),
+                $"setup: an open from the search tab's results failed (opened {failedOpen}, search {failedSearchTab.IsSearchTab}, results {failedSearchTab.ShowsSearchResults}, unavailable {failedSearchTab.IsUnavailable}, at {failedSearchTab.CurrentPath})");
+            tabsWithSearch = Vm.LeftPane.Tabs.Count;
+            driveRow = (await TreeContainer(tree, driveNode))!;
+            driveRow.Focus();
+            await Settle(200);
+            try { Clipboard.Clear(); } catch { }
+            Vm.StatusMessage = "before K12g";
+            PressChord(driveRow, Key.V, ModifierKeys.Control);
+            await Settle(500);
+            pasteMessage = Vm.StatusMessage;
+            Check(pasteMessage.StartsWith("Nothing pasted. The tab does not show", StringComparison.Ordinal),
+                $"K12: after a failed open from its results, Ctrl+V on the tree row of the folder the search tab is rooted at pastes nothing and says why ('{pasteMessage}')");
+            Task treeOpenBefore = TreeOpen();
+            int failedTabNavigated = 0;
+            void CountFailedTabNavigated(bool _) => failedTabNavigated++;
+            failedSearchTab.FolderNavigated += CountFailedTabNavigated;
+            PressChord(driveRow, Key.Enter);
+            bool enterOpened = !ReferenceEquals(TreeOpen(), treeOpenBefore);
+            await TreeOpen();
+            await WaitFor(() => !failedSearchTab.IsLoading && !failedSearchTab.ShowsSearchResults, 6000);
+            await Settle(300);
+            failedSearchTab.FolderNavigated -= CountFailedTabNavigated;
+            Check(enterOpened && ReferenceEquals(Vm.ActiveTab, failedSearchTab) && !failedSearchTab.ShowsSearchResults &&
+                  PathsEq(failedSearchTab.CurrentPath, driveRoot) && failedSearchTab.DisplayedItems.Count > 0 &&
+                  failedTabNavigated == 1 && Vm.LeftPane.Tabs.Count == tabsWithSearch,
+                $"K12: after a failed open from its results, Enter on the tree row of the folder the search tab is rooted at opens the folder in that tab (opened {enterOpened}, results {failedSearchTab.ShowsSearchResults}, at {failedSearchTab.CurrentPath}, rows {failedSearchTab.DisplayedItems.Count}, FolderNavigated x{failedTabNavigated}, tabs {tabsWithSearch} -> {Vm.LeftPane.Tabs.Count})");
+            Vm.LeftPane.CloseTab(failedSearchTab);
+            Vm.LeftPane.ActiveTab = tab;
+            await Settle(300);
+
+            // K6. Focus moved into the other pane's list (Tab) makes that pane active, and the keys act there.
+            if (!Vm.IsDualPane) await Vm.ToggleDualPaneAsync();
+            await Settle(600);
+            var left = Vm.LeftPane.ActiveTab!;
+            var right = Vm.RightPane.ActiveTab!;
+            left.ViewMode = BrowserViewMode.Details;
+            right.ViewMode = BrowserViewMode.Details;
+            await Open(left, leftDir);
+            await Open(right, rightDir);
+            var leftList = (ListView)LeftPane.FindName("DetailsListView");
+            var rightList = (ListView)RightPaneCtl.FindName("DetailsListView");
+            Vm.ActivatePane(Vm.LeftPane);
+            right.UpdateSelection([Item(right, "R")!]);
+            var lRow = await SelectAndFocus(leftList, left, "L");
+            var rRow = Row(rightList, right, "R")!;
+            Check(ReferenceEquals(Vm.ActivePane, Vm.LeftPane) && lRow.IsKeyboardFocused, "setup: left pane active, focus on its row L, R selected on the right");
+            PressChord(lRow, Key.Tab);
+            rRow.Focus();
+            await Settle(200);
+            Check(ReferenceEquals(Vm.ActivePane, Vm.RightPane), "K6: focus moved into the right pane's list makes the right pane active");
+            PressChord(rRow, Key.Enter);
+            await WaitFor(() => PathsEq(right.CurrentPath, r) && !right.IsLoading, 4000);
+            await Settle(300);
+            Check(PathsEq(right.CurrentPath, r) && PathsEq(left.CurrentPath, leftDir),
+                $"K6: Enter then opens the right pane's selection (right {right.CurrentPath}, left {left.CurrentPath})");
+
+            // K6b. A press on the empty part of the left list makes the left pane active while focus stays on the right
+            // list's row: the keys act on the pane pressed last, not on the list that has focus.
+            await Open(right, rightDir);
+            rRow = await SelectAndFocus(rightList, right, "R");
+            left.UpdateSelection([Item(left, "L")!]);
+            await Settle(200);
+            var leftBlank = FindDescendant<ScrollViewer>(leftList)!;
+            leftBlank.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice, Environment.TickCount, MouseButton.Right) { RoutedEvent = Mouse.PreviewMouseDownEvent });
+            await Settle(200);
+            Check(ReferenceEquals(Vm.ActivePane, Vm.LeftPane) && rRow.IsKeyboardFocused,
+                $"setup: the press made the left pane active, focus still on R ({Keyboard.FocusedElement?.GetType().Name})");
+            PressChord(rRow, Key.Enter);
+            await WaitFor(() => PathsEq(left.CurrentPath, l) && !left.IsLoading, 4000);
+            await Settle(300);
+            Check(PathsEq(left.CurrentPath, l) && PathsEq(right.CurrentPath, rightDir) && ReferenceEquals(Vm.ActivePane, Vm.LeftPane),
+                $"K6b: Enter acts on the pane pressed last (left {left.CurrentPath}, right {right.CurrentPath})");
+
+            // K6c. Shift+F10 or the menu key in the right list while the left pane is active: the menu opens on the right
+            // pane's items, so the right pane becomes the active one (its items act there).
+            Check(ReferenceEquals(Vm.ActivePane, Vm.LeftPane) && rRow.IsKeyboardFocused, "setup: left pane active, focus on the right list's row R");
+            var cmCtor = typeof(ContextMenuEventArgs).GetConstructors(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+                .OrderBy(c => c.GetParameters().Length).First();
+            var cmArgs = (ContextMenuEventArgs)cmCtor.Invoke(cmCtor.GetParameters()
+                .Select(p => p.ParameterType == typeof(bool) ? true : p.ParameterType == typeof(double) ? -1.0 : (object)rRow).ToArray());
+            cmArgs.RoutedEvent = FrameworkElement.ContextMenuOpeningEvent;
+            rRow.RaiseEvent(cmArgs);
+            await Settle(200);
+            Check(ReferenceEquals(Vm.ActivePane, Vm.RightPane), "K6c: a menu opened with the keyboard in the right list makes the right pane active");
+            await Vm.CopyFullPathAsync();
+            clip = ClipboardText();
+            Check(PathsEq(clip.Trim(), r), $"K6c: and its Copy Full Path copies the right pane's item ('{clip}')");
+
+            Check(DispatcherErrors == errorsBefore, "no unexpected-error dialog was raised");
+        }
+        finally
+        {
+            Volatile.Write(ref collecting, false);
+            HoldModifiers(ModifierKeys.None);
+            if (openMenu is not null) openMenu.IsOpen = false;
+            foreach (var lockedTab in Vm.LeftPane.Tabs.Where(t => t.IsLocked).ToList())
+            {
+                lockedTab.IsLocked = false; // K12 locks a tab; the session file must not keep it for the next mode
+                lockedTab.LockedRootPath = null;
+            }
+            settings.Current.ConfirmRecycleBinDelete = confirmBefore;
+            queue.ConflictResolver = originalResolver;
+            try { Clipboard.Clear(); } catch { }
+            await ResetPanes(root);
+        }
+    }
+
+    // ── 1.3.6: a reload of the folder on screen keeps what the user is typing and the preview they look at; the note box
+    // saves to the item it was typed for ──
+    static TextBox NoteTextBox() =>
+        FindAll<TextBox>(Win).First(t => System.Windows.Data.BindingOperations.GetBinding(t, TextBox.TextProperty)?.Path.Path == "NoteBox.Text");
+
+    /// <summary>The note item_metadata.json holds for the item, not the store's memory (which keeps a note it failed to write).</summary>
+    static string? NoteOnDisk(string path)
+    {
+        try
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(Tags.MetadataFilePath));
+            string key = OrbitFileManager.Utilities.PathValidator.NormalizePath(path);
+            foreach (var entry in doc.RootElement.EnumerateObject())
+            {
+                if (string.Equals(entry.Name, key, StringComparison.OrdinalIgnoreCase) && entry.Value.TryGetProperty("note", out var note))
+                    return note.GetString();
+            }
+            return null;
+        }
+        catch (IOException ex)
+        {
+            return $"(unreadable: {ex.Message})";
+        }
+    }
+
+    /// <summary>Types at the end of the box, as a person does after clicking into it.</summary>
+    static void TypeInto(TextBox box, string text)
+    {
+        box.Focus();
+        Keyboard.Focus(box);
+        box.CaretIndex = box.Text.Length;
+        box.SelectedText = text;
+        box.CaretIndex = box.Text.Length; // SelectedText leaves the inserted text selected
+    }
+
+    static void WriteSmallPng(string path)
+    {
+        const int W = 64, H = 48;
+        var pixels = new byte[W * H * 4];
+        for (int i = 0; i < pixels.Length; i++) pixels[i] = (byte)(i % 4 == 3 ? 255 : i * 7 % 251);
+        var enc = new PngBitmapEncoder();
+        enc.Frames.Add(BitmapFrame.Create(BitmapSource.Create(W, H, 96, 96, PixelFormats.Bgra32, null, pixels, W * 4)));
+        using var fs = File.Create(path);
+        enc.Save(fs);
+    }
+
+    static async Task ReloadKeepTest()
+    {
+        ClearTags();
+        await ResetPanes(Path.Combine(Path.GetTempPath(), "orbit-no-such-folder"));
+        string root = Path.Combine(Path.GetTempPath(), "orbit-reloadkeep");
+        try { Directory.Delete(root, true); } catch { }
+        string movedTo = Path.Combine(root, "moved");
+        Directory.CreateDirectory(movedTo);
+        string aPath = Path.Combine(root, "a.png"), bPath = Path.Combine(root, "b.txt"), cPath = Path.Combine(root, "c.txt"), dPath = Path.Combine(root, "d.txt");
+        WriteSmallPng(aPath);
+        File.WriteAllText(bPath, "b");
+        File.WriteAllText(cPath, "c");
+        File.WriteAllText(dPath, "d");
+        bool previewWasShown = Vm.ShowPreviewPanel;
+        System.ComponentModel.PropertyChangedEventHandler? onPreview = null;
+        try
+        {
+            Vm.ShowPreviewPanel = true;
+            Vm.ActivatePane(Vm.LeftPane);
+            var tab = Vm.LeftPane.ActiveTab!;
+            tab.ViewMode = BrowserViewMode.Details;
+            await tab.NavigateAsync(root);
+            await WaitTabLoaded();
+            var lv = LeftPane.GetActiveListView();
+            var address = (TextBox?)LeftPane.FindName("PaneAddressTextBox") ?? FindDescendants<TextBox>(LeftPane).First(t => t.Name == "PaneAddressTextBox");
+
+            // 1. An address being typed survives a reload of the folder on screen (here the watcher's).
+            Vm.BeginAddressEdit();
+            await Settle(200);
+            address.Focus();
+            Keyboard.Focus(address);
+            address.SelectAll();
+            address.SelectedText = @"C:\typ";
+            await Settle(100);
+            File.WriteAllText(Path.Combine(root, "new1.txt"), "n");
+            bool listed = await WaitFor(() => Item(tab, "new1.txt") is not null);
+            await Settle(500);
+            Check(listed && tab.IsAddressEditing && address.IsVisible && address.IsKeyboardFocused && address.Text == @"C:\typ",
+                $"an address being typed survives a reload of the folder on screen (listed {listed}, editing {tab.IsAddressEditing}, visible {address.IsVisible}, focused {address.IsKeyboardFocused}, text '{address.Text}')");
+
+            // 2. Enter on the unchanged address reloads the folder and ends the edit.
+            tab.AddressInputText = tab.CurrentPath;
+            await Settle(100);
+            Vm.StatusMessage = string.Empty;
+            PressKey(address, Key.Enter);
+            await WaitFor(() => Vm.StatusMessage.StartsWith("Opened", StringComparison.Ordinal), 5000);
+            await Settle(300);
+            Check(!tab.IsAddressEditing && !address.IsVisible && Vm.StatusMessage.StartsWith("Opened", StringComparison.Ordinal),
+                $"Enter on the folder on screen ends the edit (editing {tab.IsAddressEditing}, status '{Vm.StatusMessage}')");
+
+            // 2b. A tree row, a favorite or a Recent folder is clicked (NavigateToPathAsync): the path is checked, up to
+            // 2.5 s on a share, then listed. An address the user begins typing meanwhile stays when the folder lands,
+            // whether another folder opens or the one on screen reloads: the click submitted no edit. The typing begins
+            // right after the click (during the check), or once the tab lists (posted when its load starts, so it runs
+            // before the listing can land).
+            foreach (var (target, what) in new[] { (movedTo, "another folder"), (root, "the folder on screen") })
+            foreach (bool whileListing in new[] { false, true })
+            {
+                bool tried = false;
+                for (int attempt = 1; attempt <= 5 && !tried; attempt++)
+                {
+                    await tab.NavigateAsync(root);
+                    await Settle(200);
+                    string? during = null;
+                    void TypeAddress()
+                    {
+                        during = tab.IsLoading ? "the listing" : "the path check";
+                        Vm.BeginAddressEdit(); // Ctrl+L
+                        tab.AddressInputText = @"C:\typed meanwhile";
+                    }
+                    System.ComponentModel.PropertyChangedEventHandler? onLoad = null;
+                    if (whileListing)
+                    {
+                        onLoad = (_, e) =>
+                        {
+                            if (e.PropertyName != nameof(BrowserTabViewModel.IsLoading) || !tab.IsLoading) return;
+                            tab.PropertyChanged -= onLoad;
+                            _ = Application.Current.Dispatcher.BeginInvoke(TypeAddress);
+                        };
+                        tab.PropertyChanged += onLoad;
+                    }
+                    Task open = Vm.NavigateToPathAsync(target);
+                    if (!whileListing && !open.IsCompleted)
+                        TypeAddress();
+                    await open;
+                    if (onLoad is not null) tab.PropertyChanged -= onLoad;
+                    await Settle(300);
+                    if (during is null || (whileListing && during != "the listing"))
+                    {
+                        Log($"  2b attempt {attempt}: the open of {what} ended before the typing ({during ?? "not begun"}); trying again");
+                        PressKey(address, Key.Escape);
+                        continue;
+                    }
+                    tried = true;
+                    Check(PathsEq(tab.CurrentPath, target) && tab.IsAddressEditing && address.IsVisible && address.Text == @"C:\typed meanwhile",
+                        $"2b: an address begun during {during} of {what} stays when it lands (at '{tab.CurrentPath}', editing {tab.IsAddressEditing}, visible {address.IsVisible}, text '{address.Text}')");
+                    PressKey(address, Key.Escape);
+                    await Settle(200);
+                }
+                if (!tried)
+                    Log($"SKIP 2b ({what}, {(whileListing ? "listing" : "path check")}): the open never waited");
+            }
+            await tab.NavigateAsync(root);
+            await WaitTabLoaded();
+
+            // 3. Switching tabs ends the edit of the tab left; coming back shows the breadcrumb.
+            Vm.BeginAddressEdit();
+            await Settle(200);
+            address.SelectedText = @"D:\half";
+            await Vm.LeftPane.NewTabAsync(root);
+            await WaitTabLoaded();
+            var second = Vm.LeftPane.ActiveTab!;
+            Check(!ReferenceEquals(second, tab) && !tab.IsAddressEditing && PathsEq(tab.AddressInputText, tab.CurrentPath),
+                $"switching tabs ends the address edit of the tab left (editing {tab.IsAddressEditing}, text '{tab.AddressInputText}')");
+            Vm.LeftPane.ActiveTab = tab;
+            await Settle(300);
+            Check(!address.IsVisible, "coming back to it shows the breadcrumb, not the old typing");
+            Vm.LeftPane.CloseTab(second);
+            await Settle(300);
+
+            // 4. The note being typed (text, focus, caret) and the preview (not decoded again, zoom kept) survive a reload.
+            var a = Item(tab, "a.png")!;
+            lv.SelectedItem = a;
+            lv.UpdateLayout();
+            (lv.ItemContainerGenerator.ContainerFromItem(a) as ListViewItem)?.Focus();
+            bool previewed = await WaitFor(() => Vm.CurrentPreview.Name == "a.png" && Vm.CurrentPreview.Kind == PreviewKind.Image, 8000);
+            await Settle(300);
+            Vm.IsFitToPanel = false;
+            Vm.ImageZoom = 2;
+            var note = NoteTextBox();
+            int previews = 0;
+            onPreview = (_, e) => { if (e.PropertyName == nameof(MainViewModel.CurrentPreview)) previews++; };
+            Vm.PropertyChanged += onPreview;
+            TypeInto(note, "draft");
+            await Settle(200);
+            int caret = note.SelectionStart, selected = note.SelectionLength;
+            Check(previewed && note.IsKeyboardFocused && Vm.NoteBox.Text == "draft" && Vm.NoteBox.OwnerLabel == "Note for a.png",
+                $"setup: a.png previewed ({Vm.CurrentPreview.Kind}), 'draft' typed in its note box ({Vm.NoteBox.OwnerLabel}, focused {note.IsKeyboardFocused})");
+            File.WriteAllText(Path.Combine(root, "new2.txt"), "n");
+            listed = await WaitFor(() => Item(tab, "new2.txt") is not null);
+            await Settle(600);
+            var aAfter = Item(tab, "a.png");
+            Check(listed && Vm.NoteBox.Text == "draft" && note.Text == "draft" && note.IsKeyboardFocused && note.SelectionStart == caret && note.SelectionLength == selected,
+                $"the note being typed keeps its text, focus and caret through a reload (text '{note.Text}', focused {note.IsKeyboardFocused}, caret {note.SelectionStart}/{caret})");
+            Check(previews == 0 && Vm.ImageZoom == 2 && !Vm.IsFitToPanel,
+                $"the preview is not decoded again and keeps its zoom ({previews} preview changes, zoom {Vm.ImageZoom}, fit {Vm.IsFitToPanel})");
+            Check(aAfter is not null && !ReferenceEquals(aAfter, a) && ReferenceEquals(tab.SelectedItem, aAfter) && ReferenceEquals(lv.SelectedItem, aAfter),
+                "the tab and the list select the reloaded a.png");
+            Check(Tags.GetMetadata(aPath) is null, "the reload saved nothing");
+
+            // 5. A selection cleared and put back within one dispatcher operation is previewed once, as it ends.
+            var current = tab.SelectedItems.ToList();
+            tab.UpdateSelection([]);
+            tab.UpdateSelection(current);
+            await Settle(500);
+            Check(previews == 0 && note.IsKeyboardFocused && Vm.NoteBox.Text == "draft" && Tags.GetMetadata(aPath) is null,
+                $"a selection cleared and restored in one step leaves the preview, the note and its focus alone ({previews} preview changes, focused {note.IsKeyboardFocused}, saved '{Tags.GetMetadata(aPath)?.Note}')");
+
+            // 6. F5 decodes the preview again (the file may have changed without its size or date changing); the note stays.
+            await Vm.RefreshAsync();
+            bool decoded = await WaitFor(() => previews >= 1 && Vm.CurrentPreview.Name == "a.png" && Vm.CurrentPreview.Kind == PreviewKind.Image, 8000);
+            await Settle(300);
+            Check(decoded && Vm.ImageZoom == 1 && Vm.NoteBox.Text == "draft",
+                $"F5 decodes the preview again ({previews} preview changes, zoom {Vm.ImageZoom}) and keeps the note being typed ('{Vm.NoteBox.Text}')");
+
+            // 7. The selection moves on (the focus stays in the note box): the text is saved to the item it was typed for.
+            TypeInto(note, " 1");
+            lv.SelectedItem = Item(tab, "b.txt");
+            await WaitFor(() => PathsEq(Vm.NoteBox.ItemPath, bPath), 3000);
+            await Settle(300);
+            Check(Tags.GetMetadata(aPath)?.Note == "draft 1" && Tags.GetMetadata(bPath) is null && Vm.NoteBox.Text == "" && Vm.StatusMessage == "Saved note for 'a.png'.",
+                $"selecting another item saves the note to a.png, not to b.txt (a '{Tags.GetMetadata(aPath)?.Note}', b '{Tags.GetMetadata(bPath)?.Note}', box '{Vm.NoteBox.Text}', status '{Vm.StatusMessage}')");
+            TypeInto(note, "for-b");
+            lv.SelectedItem = Item(tab, "c.txt");
+            await WaitFor(() => PathsEq(Vm.NoteBox.ItemPath, cPath), 3000);
+            await Settle(300);
+            Check(Tags.GetMetadata(bPath)?.Note == "for-b" && Tags.GetMetadata(cPath) is null,
+                $"and the next one to b.txt (b '{Tags.GetMetadata(bPath)?.Note}', c '{Tags.GetMetadata(cPath)?.Note}')");
+            lv.SelectedItem = Item(tab, "a.png");
+            await WaitFor(() => PathsEq(Vm.NoteBox.ItemPath, aPath), 3000);
+            await Settle(200);
+            Check(Vm.NoteBox.Text == "draft 1", $"back on a.png the box shows its note ('{Vm.NoteBox.Text}')");
+
+            // 8. Clicking away from the note box saves it.
+            TypeInto(note, " v2");
+            await Settle(100);
+            Check(Tags.GetMetadata(aPath)?.Note == "draft 1", "setup: ' v2' typed, not saved yet");
+            lv.UpdateLayout();
+            (lv.ItemContainerGenerator.ContainerFromItem(lv.SelectedItem) as ListViewItem)?.Focus();
+            await Settle(200);
+            Check(Tags.GetMetadata(aPath)?.Note == "draft 1 v2", $"clicking away from the note box saves it ('{Tags.GetMetadata(aPath)?.Note}')");
+
+            // 9. A rename takes the note along; the box follows its item.
+            Check(await AnswerNameDialog(() => Vm.RenameSelectedAsync(), "a2.png"), "rename dialog answered");
+            string a2Path = Path.Combine(root, "a2.png");
+            await WaitFor(() => Item(tab, "a2.png") is not null && PathsEq(Vm.NoteBox.ItemPath, a2Path), 5000);
+            await Settle(300);
+            Check(Tags.GetMetadata(a2Path)?.Note == "draft 1 v2" && Tags.GetMetadata(aPath) is null && Vm.NoteBox.Text == "draft 1 v2" && PathsEq(Vm.NoteBox.ItemPath, a2Path),
+                $"a rename takes the note along (a2 '{Tags.GetMetadata(a2Path)?.Note}', a '{Tags.GetMetadata(aPath)?.Note}', box '{Vm.NoteBox.Text}' for {Vm.NoteBox.ItemPath})");
+
+            // 10. A queued move of the item while its note is being typed: the text is saved where the item went.
+            lv.SelectedItem = Item(tab, "d.txt");
+            await WaitFor(() => PathsEq(Vm.NoteBox.ItemPath, dPath), 3000);
+            await Settle(200);
+            TypeInto(note, "typed while moving");
+            await Settle(100);
+            await RunJob([dPath], movedTo, move: true);
+            await WaitFor(() => Item(tab, "d.txt") is null, 5000);
+            await Settle(600);
+            string dMoved = Path.Combine(movedTo, "d.txt");
+            Check(Tags.GetMetadata(dMoved)?.Note == "typed while moving" && Tags.GetMetadata(dPath) is null,
+                $"a note typed while its item is moved is saved where the item went (moved '{Tags.GetMetadata(dMoved)?.Note}', old place '{Tags.GetMetadata(dPath)?.Note}')");
+
+            // 11. Exit saves the note being typed.
+            lv.SelectedItem = Item(tab, "a2.png");
+            await WaitFor(() => PathsEq(Vm.NoteBox.ItemPath, a2Path), 3000);
+            await Settle(200);
+            TypeInto(note, "!");
+            await Settle(100);
+            Check(Tags.GetMetadata(a2Path)?.Note == "draft 1 v2", "setup: '!' typed, not saved yet");
+            Win.SaveWindowAndSession();
+            Check(Tags.GetMetadata(a2Path)?.Note == "draft 1 v2!", $"closing the window saves the note being typed ('{Tags.GetMetadata(a2Path)?.Note}')");
+
+            // 11b. item_metadata.json cannot be written (another program holds it): Save Note says so and tries again.
+            // A click focuses the button on mouse down (the note box commits on losing the focus), then runs the command.
+            var saveNote = FindAll<Button>(Win).First(b => "Save Note".Equals(b.Content));
+            TypeInto(note, " +");
+            await Settle(100);
+            bool focusMoved;
+            string statusLocked;
+            using (new FileStream(Tags.MetadataFilePath, FileMode.Open, FileAccess.Read, FileShare.None))
+            {
+                focusMoved = saveNote.Focus();
+                await Settle(100);
+                saveNote.Command.Execute(saveNote.CommandParameter);
+                await Settle(100);
+                statusLocked = Vm.StatusMessage;
+            }
+            Check(focusMoved && statusLocked.StartsWith("Could not write the note for 'a2.png'", StringComparison.Ordinal) && Vm.NoteBox.IsDirty && NoteOnDisk(a2Path) == "draft 1 v2!",
+                $"Save Note while the notes file is held reports the failure, not 'Saved note' (focus moved {focusMoved}, status '{statusLocked}', unsaved {Vm.NoteBox.IsDirty}, on disk '{NoteOnDisk(a2Path)}')");
+            saveNote.Command.Execute(saveNote.CommandParameter);
+            await Settle(100);
+            Check(Vm.StatusMessage == "Saved note for 'a2.png'." && !Vm.NoteBox.IsDirty && NoteOnDisk(a2Path) == "draft 1 v2! +",
+                $"once the file is free, Save Note writes it (status '{Vm.StatusMessage}', unsaved {Vm.NoteBox.IsDirty}, on disk '{NoteOnDisk(a2Path)}')");
+
+            // 11c. A file moved onto the item in the box (a paste with Replace): the untouched box kept the replaced
+            // file's note, and an edit of that text was written over the note that moved in.
+            string rPath = Path.Combine(root, "r.txt"), rSource = Path.Combine(movedTo, "r.txt");
+            File.WriteAllText(rPath, "r old");
+            File.WriteAllText(rSource, "r new");
+            Tags.SetNote(rPath, "approved v1");
+            Tags.SetNote(rSource, "needs fix");
+            await WaitFor(() => Item(tab, "r.txt") is not null, 5000);
+            lv.SelectedItem = Item(tab, "r.txt");
+            await WaitFor(() => PathsEq(Vm.NoteBox.ItemPath, rPath), 3000);
+            await Settle(200);
+            Check(Vm.NoteBox.Text == "approved v1", $"setup: the box shows the note of r.txt ('{Vm.NoteBox.Text}')");
+            var replaceResolver = Vm.OperationQueue.ConflictResolver;
+            Vm.OperationQueue.ConflictResolver = _ => Task.FromResult(new ConflictDecision(ConflictResolution.Overwrite, ApplyToAll: false));
+            try { await RunJob([rSource], root, move: true); }
+            finally { Vm.OperationQueue.ConflictResolver = replaceResolver; }
+            bool replacedNote = await WaitFor(() => !File.Exists(rSource) && !tab.IsLoading && Vm.NoteBox.Text == "needs fix", 5000);
+            await Settle(300);
+            Check(replacedNote && PathsEq(Vm.NoteBox.ItemPath, rPath) && !Vm.NoteBox.IsDirty && Tags.GetMetadata(rPath)?.Note == "needs fix",
+                $"a file moved onto the item in the box shows the note that moved in (box '{Vm.NoteBox.Text}' for {Vm.NoteBox.ItemPath}, unsaved {Vm.NoteBox.IsDirty}, stored '{Tags.GetMetadata(rPath)?.Note}')");
+
+            // 12. A preview that failed (here: the file was locked) is tried again by the next reload, though the file
+            // has the same size and date.
+            using (var locked = new FileStream(cPath, FileMode.Open, FileAccess.Read, FileShare.None))
+            {
+                lv.SelectedItem = Item(tab, "c.txt");
+                bool failedPreview = await WaitFor(() => Vm.CurrentPreview.Name == "c.txt" && Vm.CurrentPreview.Kind == PreviewKind.Error, 5000);
+                Check(failedPreview, $"setup: the preview of a locked file fails ({Vm.CurrentPreview.Name}, {Vm.CurrentPreview.Kind})");
+            }
+            File.WriteAllText(Path.Combine(root, "new3.txt"), "n");
+            bool retried = await WaitFor(() => Item(tab, "new3.txt") is not null && Vm.CurrentPreview.Name == "c.txt" && Vm.CurrentPreview.Kind == PreviewKind.Text, 8000);
+            Check(retried, $"once the file is free, the next reload previews it again ({Vm.CurrentPreview.Name}, {Vm.CurrentPreview.Kind})");
+
+            // 13. The same for an image: a locked one gives no picture, and its stand-in is a Binary preview, not an Error.
+            using (new FileStream(a2Path, FileMode.Open, FileAccess.Read, FileShare.None))
+            {
+                lv.SelectedItem = Item(tab, "a2.png");
+                bool fellBack = await WaitFor(() => Vm.CurrentPreview.Name == "a2.png" && Vm.CurrentPreview.Kind == PreviewKind.Binary, 5000);
+                Check(fellBack && Vm.CurrentPreview.IsFallback, $"setup: a locked image falls back to a Binary preview ({Vm.CurrentPreview.Name}, {Vm.CurrentPreview.Kind}, fallback {Vm.CurrentPreview.IsFallback})");
+            }
+            File.WriteAllText(Path.Combine(root, "new4.txt"), "n");
+            bool pictured = await WaitFor(() => Item(tab, "new4.txt") is not null && Vm.CurrentPreview.Name == "a2.png" && Vm.CurrentPreview.Kind == PreviewKind.Image, 8000);
+            Check(pictured, $"once the image is free, the next reload shows it ({Vm.CurrentPreview.Name}, {Vm.CurrentPreview.Kind})");
+            ShotFull(Win, "reloadkeep");
+        }
+        finally
+        {
+            if (onPreview is not null) Vm.PropertyChanged -= onPreview;
+            Vm.LeftPane.ActiveTab?.UpdateSelection([]);
+            await Settle(300);
+            Vm.ShowPreviewPanel = previewWasShown;
+            await ResetPanes(root);
+            ClearTags();
+        }
+    }
+
     // ── Copy speed, a busy UI thread, and what a copy keeps (attributes, dates, download mark, long names) ──
     static int PartFiles(string dir) => Directory.GetFiles(dir, "*", SearchOption.AllDirectories).Count(f => f.Contains(".orbit_part"));
 

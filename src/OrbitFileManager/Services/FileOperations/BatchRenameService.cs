@@ -62,6 +62,18 @@ public sealed record BatchRenamePlan(
 
 public sealed record RenamePair(string PreviousFullPath, string NewFullPath, bool IsDirectory);
 
+/// <summary>
+/// How a batch rename or an undo ended. <see cref="Renamed"/> lists what that run changed, old path to new path (empty
+/// when it failed): each caller gets its own list, so tags and tabs never follow another run's renames.
+/// </summary>
+public sealed record BatchRenameResult(bool Success, int Count, string? ErrorMessage, IReadOnlyList<RenamePair> Renamed)
+{
+    public static BatchRenameResult Failed(string errorMessage) => new(false, 0, errorMessage, []);
+
+    public void Deconstruct(out bool success, out int count, out string? errorMessage) =>
+        (success, count, errorMessage) = (Success, Count, ErrorMessage);
+}
+
 /// <summary>An item to rename, as listed: whether it is a folder comes from the listing, not from the disk.</summary>
 public sealed record RenameSource(string FullPath, bool IsDirectory);
 
@@ -123,13 +135,14 @@ public sealed class BatchRenameService
     private readonly StructuredLogger _logger;
     private readonly Stack<IReadOnlyList<RenamePair>> _undoStack = new();
 
-    public bool CanUndo => _undoStack.Count > 0;
+    // Renames and undos run one after the other: an undo started while another one renames would check names that are
+    // still moving, and two undos at once both took the same batch.
+    private readonly SemaphoreSlim _oneAtATime = new(1, 1);
 
-    /// <summary>
-    /// What the last batch rename or undo that succeeded changed, old path to new path; empty after one that failed.
-    /// Lets the app carry tags along and send tabs inside renamed folders after them.
-    /// </summary>
-    public IReadOnlyList<RenamePair> LastRenamed { get; private set; } = [];
+    // Called with each entry's current path just before it is moved (tests hold a run here).
+    private readonly Action<string>? _beforeEntryMove;
+
+    public bool CanUndo => _undoStack.Count > 0;
 
     /// <summary>The renames the next undo would reverse, or null when there is nothing to undo.</summary>
     public IReadOnlyList<RenamePair>? PeekUndo()
@@ -138,9 +151,10 @@ public sealed class BatchRenameService
             return _undoStack.Count > 0 ? _undoStack.Peek() : null;
     }
 
-    public BatchRenameService(StructuredLogger logger)
+    public BatchRenameService(StructuredLogger logger, Action<string>? beforeEntryMove = null)
     {
         _logger = logger;
+        _beforeEntryMove = beforeEntryMove;
     }
 
     /// <summary>Builds a plan for paths: checks which are folders and lists their folders once (tests and scripts).</summary>
@@ -321,34 +335,45 @@ public sealed class BatchRenameService
         return new BatchRenamePlan(items, changedCount, errorCount, null);
     }
 
-    public Task<(bool Success, int RenamedCount, string? ErrorMessage)> ExecutePlanAsync(BatchRenamePlan plan)
+    /// <summary>Renames the plan's changed items. Waits for a rename or undo that is still running.</summary>
+    public Task<BatchRenameResult> ExecutePlanAsync(BatchRenamePlan plan) => OneAtATimeAsync(() => ExecutePlan(plan));
+
+    private BatchRenameResult ExecutePlan(BatchRenamePlan plan)
     {
-        return Task.Run<(bool, int, string?)>(() =>
+        if (!plan.CanApply)
+            return BatchRenameResult.Failed("The rename plan contains unresolved validation conflicts or no changes.");
+
+        var pairs = plan.Items
+            .Where(i => i.IsChanged)
+            .Select(i => new RenamePair(i.OriginalFullPath, i.TargetFullPath, i.IsDirectory))
+            .ToList();
+
+        var (error, notRestored) = MoveInTwoSteps(pairs, ".orbit_ren_");
+        if (error is null)
         {
-            LastRenamed = [];
-            if (!plan.CanApply)
-                return (false, 0, "The rename plan contains unresolved validation conflicts or no changes.");
-
-            var pairs = plan.Items
-                .Where(i => i.IsChanged)
-                .Select(i => new RenamePair(i.OriginalFullPath, i.TargetFullPath, i.IsDirectory))
-                .ToList();
-
-            var (error, notRestored) = MoveInTwoSteps(pairs, ".orbit_ren_");
-            if (error is null)
+            lock (_undoStack)
             {
-                lock (_undoStack)
-                {
-                    _undoStack.Push(pairs);
-                }
-                LastRenamed = pairs;
-                _logger.Info("BatchRename", $"Successfully renamed {pairs.Count} items.");
-                return (true, pairs.Count, null);
+                _undoStack.Push(pairs);
             }
+            _logger.Info("BatchRename", $"Successfully renamed {pairs.Count} items.");
+            return new BatchRenameResult(true, pairs.Count, null, pairs);
+        }
 
-            _logger.Error("BatchRename", $"Batch rename failed; {notRestored.Count} item(s) could not be restored.", error);
-            return (false, 0, $"Batch rename stopped: {error.Message} {DescribeRestore(notRestored)}");
-        });
+        _logger.Error("BatchRename", $"Batch rename failed; {notRestored.Count} item(s) could not be restored.", error);
+        return BatchRenameResult.Failed($"Batch rename stopped: {error.Message} {DescribeRestore(notRestored)}");
+    }
+
+    private async Task<BatchRenameResult> OneAtATimeAsync(Func<BatchRenameResult> work)
+    {
+        await _oneAtATime.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            return await Task.Run(work).ConfigureAwait(false);
+        }
+        finally
+        {
+            _oneAtATime.Release();
+        }
     }
 
     /// <summary>
@@ -356,7 +381,7 @@ public sealed class BatchRenameService
     /// If any step fails, every entry gets its original name back, including the ones already renamed. Returns the
     /// error, if any, and the original paths of entries that could not be restored.
     /// </summary>
-    private static (Exception? Error, List<string> NotRestored) MoveInTwoSteps(IReadOnlyList<RenamePair> pairs, string tempPrefix)
+    private (Exception? Error, List<string> NotRestored) MoveInTwoSteps(IReadOnlyList<RenamePair> pairs, string tempPrefix)
     {
         var temps = new List<string?>(pairs.Count);
         int finished = 0;
@@ -434,56 +459,56 @@ public sealed class BatchRenameService
 
     private static string ParentOf(string fullPath) => Path.GetDirectoryName(fullPath) ?? string.Empty;
 
-    public Task<(bool Success, int RestoredCount, string? ErrorMessage)> UndoLastBatchRenameWrapperAsync() => UndoLastBatchAsync();
+    public Task<BatchRenameResult> UndoLastBatchRenameWrapperAsync() => UndoLastBatchAsync();
 
-    public Task<(bool Success, int RestoredCount, string? ErrorMessage)> UndoLastBatchAsync()
+    /// <summary>Gives the last batch its old names back. Waits for a rename or undo that is still running.</summary>
+    public Task<BatchRenameResult> UndoLastBatchAsync() => OneAtATimeAsync(UndoLastBatch);
+
+    private BatchRenameResult UndoLastBatch()
     {
-        return Task.Run<(bool, int, string?)>(() =>
+        IReadOnlyList<RenamePair>? batch;
+        lock (_undoStack)
         {
-            LastRenamed = [];
-            IReadOnlyList<RenamePair>? batch;
+            if (_undoStack.Count == 0)
+                return BatchRenameResult.Failed("No batch rename operation is available to undo.");
+            batch = _undoStack.Pop();
+        }
+
+        // Validate before mutating: every renamed item must still exist, and original slots must be free.
+        // Nothing has changed if this fails, so the batch stays undoable once the folder is sorted out.
+        if (FindUndoBlocker(batch) is { } blocker)
+        {
             lock (_undoStack)
             {
-                if (_undoStack.Count == 0)
-                    return (false, 0, "No batch rename operation is available to undo.");
-                batch = _undoStack.Pop();
+                _undoStack.Push(batch);
             }
+            return BatchRenameResult.Failed(blocker);
+        }
 
-            // Validate before mutating: every renamed item must still exist, and original slots must be free.
-            // Nothing has changed if this fails, so the batch stays undoable once the folder is sorted out.
-            if (FindUndoBlocker(batch) is { } blocker)
-            {
-                lock (_undoStack)
-                {
-                    _undoStack.Push(batch);
-                }
-                return (false, 0, blocker);
-            }
+        var reverse = batch.Select(p => new RenamePair(p.NewFullPath, p.PreviousFullPath, p.IsDirectory)).ToList();
+        var (error, notRestored) = MoveInTwoSteps(reverse, ".orbit_undo_");
+        if (error is null)
+        {
+            _logger.Info("BatchRename", $"Undid batch rename of {batch.Count} items.");
+            return new BatchRenameResult(true, batch.Count, null, reverse);
+        }
 
-            var reverse = batch.Select(p => new RenamePair(p.NewFullPath, p.PreviousFullPath, p.IsDirectory)).ToList();
-            var (error, notRestored) = MoveInTwoSteps(reverse, ".orbit_undo_");
-            if (error is null)
+        _logger.Error("BatchRename", $"Failed during batch rename undo; {notRestored.Count} item(s) could not be restored.", error);
+        if (notRestored.Count == 0)
+        {
+            // Nothing changed in the end: the undo can be tried again.
+            lock (_undoStack)
             {
-                _logger.Info("BatchRename", $"Undid batch rename of {batch.Count} items.");
-                LastRenamed = reverse;
-                return (true, batch.Count, null);
+                _undoStack.Push(batch);
             }
-
-            _logger.Error("BatchRename", $"Failed during batch rename undo; {notRestored.Count} item(s) could not be restored.", error);
-            if (notRestored.Count == 0)
-            {
-                // Nothing changed in the end: the undo can be tried again.
-                lock (_undoStack)
-                {
-                    _undoStack.Push(batch);
-                }
-            }
-            return (false, 0, $"Undo stopped: {error.Message} {DescribeRestore(notRestored)}");
-        });
+        }
+        return BatchRenameResult.Failed($"Undo stopped: {error.Message} {DescribeRestore(notRestored)}");
     }
 
-    private static void MoveEntry(string source, string destination, bool isDirectory)
+    private void MoveEntry(string source, string destination, bool isDirectory)
     {
+        _beforeEntryMove?.Invoke(source);
+
         // Names Windows would rewrite ("nul", "rep.") are used as they are on disk, never their neighbour. Both sides
         // take the same form: Directory.Move refuses "\\?\C:\" to "C:\" as two volumes.
         if (PathValidator.NeedsExtendedPath(source) || PathValidator.NeedsExtendedPath(destination))

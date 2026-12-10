@@ -60,17 +60,20 @@ public sealed class PreviewService
         {
             cancellationToken.ThrowIfCancellationRequested();
             var (largeIcon, typeName) = _shell.GetEntryMetadata(item.FullPath, item.Extension, item.IsDirectory, largeIcon: true);
+            // Set when something could not be read or pictured: the preview below is a stand-in (IsFallback).
+            bool fallback = false;
 
             try
             {
                 if (item.IsDirectory)
                 {
                     var dirInfo = new DirectoryInfo(item.FullPath);
-                    string summary = BuildQuickDirectorySummary(dirInfo, cancellationToken);
+                    string summary = BuildQuickDirectorySummary(dirInfo, ref fallback, cancellationToken);
 
                     return new FilePreviewData
                     {
                         Kind = PreviewKind.Directory,
+                        IsFallback = fallback,
                         Name = item.Name,
                         FullPath = item.FullPath,
                         TypeDescription = typeName,
@@ -142,18 +145,20 @@ public sealed class PreviewService
                             PixelHeight = height
                         };
                     }
+                    fallback = true; // no picture: locked, still being written or unreadable
                 }
 
                 // 2. PDF Preview (Shell Page 1 Visual + PDF Header/Page Metadata)
                 if (string.Equals(item.Extension, ".pdf", StringComparison.OrdinalIgnoreCase) && length > 0)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    string pdfMeta = InspectPdfMetadata(fileInfo.FullName);
+                    string pdfMeta = InspectPdfMetadata(fileInfo.FullName, ref fallback);
                     BitmapSource? pdfThumb = ThumbnailService.TryExtractShellImage(fileInfo.FullName, 720, thumbnailOnly: true);
 
                     return new FilePreviewData
                     {
                         Kind = pdfThumb is not null ? PreviewKind.Image : PreviewKind.Binary,
+                        IsFallback = fallback || pdfThumb is null,
                         Name = item.Name,
                         FullPath = item.FullPath,
                         TypeDescription = typeName,
@@ -185,6 +190,7 @@ public sealed class PreviewService
                     return new FilePreviewData
                     {
                         Kind = mediaThumb is not null ? PreviewKind.Image : PreviewKind.Binary,
+                        IsFallback = isVideo && mediaThumb is null,
                         Name = item.Name,
                         FullPath = item.FullPath,
                         TypeDescription = typeName,
@@ -204,13 +210,14 @@ public sealed class PreviewService
                 }
 
                 // 4. Text / Code Files
-                if (TextExtensions.Contains(item.Extension) || (length > 0 && length <= 16_384 && LooksLikeUtf8Text(fileInfo.FullName)))
+                if (TextExtensions.Contains(item.Extension) || (length > 0 && length <= 16_384 && LooksLikeUtf8Text(fileInfo.FullName, ref fallback)))
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     var (text, truncated) = ReadBoundedText(fileInfo.FullName, length);
                     return new FilePreviewData
                     {
                         Kind = PreviewKind.Text,
+                        IsFallback = fallback,
                         Name = item.Name,
                         FullPath = item.FullPath,
                         TypeDescription = typeName,
@@ -230,11 +237,12 @@ public sealed class PreviewService
                 // 5. Binary Header & Hex Inspection Fallback
                 string binarySummary = length == 0
                     ? "Empty file (0 bytes)."
-                    : BuildBinaryHeaderSummary(fileInfo.FullName);
+                    : BuildBinaryHeaderSummary(fileInfo.FullName, ref fallback);
 
                 return new FilePreviewData
                 {
                     Kind = PreviewKind.Binary,
+                    IsFallback = fallback,
                     Name = item.Name,
                     FullPath = item.FullPath,
                     TypeDescription = typeName,
@@ -268,7 +276,8 @@ public sealed class PreviewService
         }, cancellationToken);
     }
 
-    private static string InspectPdfMetadata(string filePath)
+    /// <param name="readFailed">Set when the file could not be read.</param>
+    private static string InspectPdfMetadata(string filePath, ref bool readFailed)
     {
         try
         {
@@ -291,6 +300,7 @@ public sealed class PreviewService
         }
         catch
         {
+            readFailed = true;
             return "PDF Document";
         }
     }
@@ -344,7 +354,8 @@ public sealed class PreviewService
         return string.Join(Environment.NewLine, lines);
     }
 
-    private static string BuildBinaryHeaderSummary(string filePath)
+    /// <param name="readFailed">Set when the file could not be read.</param>
+    private static string BuildBinaryHeaderSummary(string filePath, ref bool readFailed)
     {
         try
         {
@@ -381,6 +392,7 @@ public sealed class PreviewService
         }
         catch
         {
+            readFailed = true;
             return "Binary file — double-click to launch default handler.";
         }
     }
@@ -444,7 +456,8 @@ public sealed class PreviewService
         return (text, totalBytes > MaxTextPreviewBytes);
     }
 
-    private static bool LooksLikeUtf8Text(string filePath)
+    /// <param name="readFailed">Set when the file could not be read.</param>
+    private static bool LooksLikeUtf8Text(string filePath, ref bool readFailed)
     {
         try
         {
@@ -460,11 +473,13 @@ public sealed class PreviewService
         }
         catch
         {
+            readFailed = true;
             return false;
         }
     }
 
-    private static string BuildQuickDirectorySummary(DirectoryInfo dirInfo, CancellationToken cancellationToken)
+    /// <param name="readFailed">Set when the folder could not be listed.</param>
+    private static string BuildQuickDirectorySummary(DirectoryInfo dirInfo, ref bool readFailed, CancellationToken cancellationToken)
     {
         try
         {
@@ -487,6 +502,7 @@ public sealed class PreviewService
         }
         catch
         {
+            readFailed = true;
             return "Contents inaccessible";
         }
     }

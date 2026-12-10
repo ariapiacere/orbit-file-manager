@@ -22,6 +22,7 @@ public partial class TextPromptDialog : Window
         bool validateAsFileName = true)
     {
         InitializeComponent();
+        PreviewKeyDown += KeyRouting.IgnoreHeldEnter; // Enter held on New Folder does not take the suggested name
         Title = title;
         PromptLabel.Text = prompt;
         InputBox.Text = initialValue;

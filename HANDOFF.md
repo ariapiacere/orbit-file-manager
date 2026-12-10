@@ -1,5 +1,225 @@
 # Engineering Handoff — Orbit File Manager (For Claude)
 
+## 2026-12-11 (after 1.3.5) — 1.3.6: what you see is what you act on
+
+From the review plan: UX1, AS2, UX2, AS3+UX10, AS4+PE2, AS6+PE1, AS7, AS8, AS11, AS1, AS9. 1.3.5 is released
+(ec6d8a6); this is 1.3.6. The rule behind them all: a command acts on what the window shows, and a reload never
+replaces what the user is doing (selecting, typing an address or a note, looking at a preview).
+
+**The items**
+- **UX1. A tab switch shows the tab's own selection and scroll.** Tabs share their pane's ListViews.
+  `ListSelectionRules.RowsLeftTheList`: a SelectionChanged that only reports rows no longer in the list is not a user
+  deselect, so code that removes rows sets `tab.SelectedItems` itself (`ApplyFilterAndSort`, `RemoveEntries` and
+  `InitializeAsSearchTab` do). `OnPaneVmPropertyChanging(ActiveTab)` stores a `LeftTabView` for the tab left (path,
+  `ListReplacedCount`, view mode, offsets, focused path, count); `FinishTabSwitch` (Loaded priority) restores it if
+  `StillFits`, else top-left (Details always starts at the left), syncs the selection (scrolling to it only when
+  nothing was restored) and puts focus back in the list. Queued work for a tab checks it is still `PaneVm.ActiveTab`.
+- **AS2. A reload keeps the selection as it is when the listing lands.** `LoadFolderAsync(…, keepSelectionAtLanding)`
+  reads `CurrentSelectionPaths()` after the listing, above `IsUnavailable = false; _sessionSelectPath = null` and
+  `ApplyFilterAndSort`, with no await in between. Explicit paths (new folder, a copy's files, a rename) win; the
+  landing reads `_loadingSelectPaths`. `SyncSelectionIntoActiveList` scrolls only when the selection changed
+  (`_lastSynced` = tab, list, primary path, count); a same-selection reload puts back `_offsetBeforeRowsReplaced`
+  (replacing rows moves a Details list scrolled to its end).
+- **UX2. Keys go to the control that has them, and act on the active pane.** One pure table,
+  `KeyRouting.ForListKey(scope, mods, key, isRepeat)`; `Window_PreviewKeyDown` classifies the focus
+  (`ClassifyKeyScope`) and runs `RunListKeyAsync`. FileList and Clicked (chrome focused by a click) keep every list
+  key; TabbedTo (`_focusedByNavigationKey`) leaves Enter, Delete and F2 to the control. Tree: Enter opens the row
+  (`OpenTreeFolderAsync`); Delete, Shift+Delete, F2, Ctrl+C and Ctrl+X do nothing; Ctrl+V pastes only into the folder
+  the tab shows. Never activate a pane per key (a press on the other pane must win): besides a click
+  (`PaneRoot_PreviewMouseDown`), a pane activates when focus enters its file list from elsewhere in the window
+  (`Window_PreviewGotKeyboardFocus`) or its context menu opens (`PaneRoot_ContextMenuOpening`). Repeats are swallowed
+  except Backspace, Ctrl+Tab and Alt+arrows.
+- **AS8. One batch rename or undo at a time.** `BatchRenameService` runs plans and undos through a `SemaphoreSlim` and
+  returns a `BatchRenameResult` with its own `Renamed` pairs (no shared `LastRenamed`). `OpenBatchRenameAsync` refuses
+  while an undo runs (`UndoStillRunningMessage`). Commands that must not overlap go through
+  `MainWindow.RunOnceAsync(command, stillRunningMessage)`: F2, Ctrl+Z ("Nothing to undo." when there is none) and the
+  custom shortcuts BatchRename, AdvancedSearch, DuplicateFinder, FolderSizeAnalyzer and CalculateChecksums; NewTab,
+  RestoreClosedTab, ToggleDualPane and ToggleHiddenFiles stay direct. An `AsyncRelayCommand` is not `IsRunning` in its
+  synchronous part; modality covers its open dialog.
+- **AS3. A reload keeps the address being typed and the preview.** A load ends the address edit only if it opens
+  another folder, is not a follow (`keepAddressEdit`) and began while that edit was open (`_addressEditCount`;
+  `AddressEditRule(Keep, EditAtStart)` in `_loadingAddressEdit`, passed on as `continuedOpen` by a restart). A command
+  that awaits before it opens reads `OpenAddressEdit` before its first await, passes it on and ends only that edit
+  (`EndAddressEdit`); never close "whatever edit is open" after an await. A tab switch ends it
+  (`BrowserPaneViewModel.OnActiveTabChanged`). `_previewKey` (path, size, mtime) keeps an unchanged file's preview and
+  zoom; F5, `RefreshAllTabsAsync`, an operation that touched the file and a `RetryOnReload` preview clear it. Preview
+  and note refreshes go through `QueuePreviewRefresh` (one Normal-priority operation), so a reload must leave
+  `SelectedItem` final at the end of its continuation.
+- **UX10. Notes save themselves, to the item they were typed for.** `ItemNoteEditor` (`MainViewModel.NoteBox`, label
+  "Note for <name>") replaces `SelectedItemNote` and belongs to one normalized path: `ShowFor(same)` keeps typed text,
+  `ShowFor(other)` first commits to the item left, and `Commit` writes changed text to `NoteBox.ItemPath`, never to
+  the selection by then. It saves on a selection change, focus loss (`NoteTextBox_LostKeyboardFocus`), Save Note
+  (`NoteBox.Save()`) and exit. Every metadata move goes through `MoveItemMetadata` (`MovePaths`, then
+  `NoteBox.FollowMoves`).
+- **AS4 + PE2. F5: the tabs on screen first, over copied lists.** `WorkspaceRefresh.Start(shown,
+  GetAllOpenTabs().ToList(), …)` awaits only the shown tabs, then "Refreshed workspace."; the others start when those
+  are done or after `OthersAfter` (1 s), at most `MaxOthersAtOnce` (3), failures logged under "Refresh". The drive
+  rebuild is no longer awaited. `LoadFolderAsync` returns false for a closed tab (`IsClosed`) first thing; keep it
+  first. Pass a copied tab list to anything that awaits per tab.
+- **AS6 + PE1. One thumbnail job per tab, only on screen.** `TabThumbnailJobs` keeps a CTS per tab and a `_complete`
+  set; `ThumbnailsOnScreen` (MainViewModel's `TabThumbnailsLoader`) follows both panes' ActiveTab and Tabs. A hidden
+  tab's load starts nothing, hiding or closing stops the job, showing again resumes an unfinished one. A tab's own
+  reload, leaving Thumbnails, searching or closing cancels only its own job. Snapshot: shown rows first, then items
+  the quick filter hides. Code that changes which tab is shown calls `ThumbnailsOnScreen.Sync()`.
+- **AS7. A folder moved while its tab opens another.** A reload after a copy already waits for another open (1.3.5,
+  `IsOpeningAnotherFolder`); now a move does too. `FollowRenamedFolders(moves)` offers the moves to every open tab.
+  `FollowMovedFoldersAsync` maps `CurrentPath`, `_loadingPath`, `_loadingSelectPaths` and `_historyStepTarget` once
+  with `PathValidator.MovedPath(path, moves)` (closest moved folder wins) and decides once: follow (not
+  `IsOpeningAnotherFolder`), retarget (the folder on screen is renamed in place, watcher detached,
+  `_reloadIfOpenFails` set) or restart (an open heading into the moved tree goes on there with its history flag, items
+  to select and address rule). Back then leads to the new name (stack entries are not renamed). Remap with `MovedPath`
+  (literal), never GetRelativePath/Combine (SE1).
+- **AS11. Commands that await act on the tab and pane they captured.** `OpenPathAsync` (address bar, tree, favorites),
+  New Folder, New Text File, Rename, Swap (both tabs at once), Open, Open Containing Folder, Advanced Search and
+  Folder Size. `NavigateOrSpawnIfLockedAsync(tab, path)` returns false for a closed tab; it and `OpenInNewTabAsync`
+  activate the pane only while it `IsActivePane` ('+' still does). A closed tab: nothing opens, plus "Not opened: …".
+  `OnPaneDirectoryNavigated` mirrors and updates the drive summary only for the pane's shown tab. Never read
+  ActiveTab/ActivePane again after an await here.
+- **AS1. Batch Rename cannot close while it renames.** Apply shows 'Checking…' (`RulesPanel` off; the re-read and the
+  plan take a token cancelled in Closed, then a `_closed` check: nothing renamed, no error). `_renaming` is set right
+  before `ExecutePlanAsync`, with no await after that check: `CancelBtn` off, 'Renaming…', and Closing refuses Esc,
+  Cancel, the close box and Alt+F4. `DialogResult = true` only on an open window; a failure shows its error and stays
+  open. ShowDialog returns once the outcome is known, so `OpenBatchRenameAsync` (unchanged) moves tags, follows
+  folders and offers Undo; keep released tabs reloading only after it returns.
+- **AS9. Duplicate Finder cannot close while it deletes.** `SetDeleting(on, label)` before the first await turns off
+  the ticks (`MarksEditable`), `ScanControlsPanel`, `CloseButton` and Recycle ('Checking…', then 'Moving to Recycle
+  Bin…' or 'Deleting…'); `Window_Closing` refuses; `UpdateCheckedButtonState` and `RunScanAsync` return early. The
+  question, count and 'EVERY copy checked' warning are read at the click; a delete that removed anything clears the
+  list before the rescan; `_closed` guards follow each await. `ShowDuplicateFinderDialog` returns the removed paths
+  (`FilesModified` is gone); MainViewModel reloads `AffectedTabs.ParentFolders(removed)`.
+
+**Product decisions (intended; do not "fix" them)**
+- Per-tab scroll memory; Details starts at the left; a same-selection reload does not scroll; a copy's selection wins.
+- Keys act on the active pane; besides a click, a pane activates when keyboard focus enters its file list from
+  elsewhere or its context menu opens, never per key. After a mouse click on a control keys still act on the list; a
+  control reached with Tab or the arrows keeps Enter, Delete and F2. Tree: Enter opens the folder; Delete,
+  Shift+Delete, F2, Ctrl+C and Ctrl+X do nothing. Holding a key runs a file-changing action once; navigation keys
+  repeat.
+- Notes autosave silently on selection change, focus loss and exit. A tab switch ends the address edit. F5 and Orbit's
+  own file operations re-decode the preview; watcher and poll reloads do not. A moved folder is reloaded at its new
+  place after a failed open.
+- F5 reloads the shown tabs first, the others in the background (at most 3 at once). Hidden tabs stop their thumbnails
+  and resume when shown. Commands that await act on their captured tab/pane; a closed tab means nothing opens, plus a
+  status message.
+- Batch Rename: Cancel allowed during 'Checking…', blocked during 'Renaming…'. Duplicate Finder: close blocked during
+  the delete, no Stop button.
+
+**After adversarial review (rounds 1–9: 23 confirmed, all fixed; 4 pre-existing fixed on request; 2 refuted; round 9
+confirmed none)**
+- **Scroll and focus.** `_lastSynced` is the selection the list shows; the user's own changes write it too
+  (`RememberShownSelection`), and code that changes the list's selection under `_isSyncingSelection` must call it, or
+  the next same-selection reload scrolls back once. Focus that follows into the list must not scroll (a realized row
+  may be off screen): `ListSelectionRules.RowToFocus`.
+- **What the list shows counts, not the path.** A search tab's `CurrentPath` is its scope folder. `ShowsSearchResults`
+  is true from `InitializeAsSearchTab` until a folder listing lands, even after an open from them failed
+  (`IsSearchTab` is false by then). `LoadFolderAsync` uses `replacesTheList = !isSamePath || _showsSearchResults` for
+  the quick-filter clear, the landing selection and FolderNavigated; the error, Back and address rules stay on
+  `isSamePath`. Raise FolderNavigated only through `RaiseFolderNavigated`: it bumps `ListReplacedCount`, which
+  `StillFits` compares. A "does this tab show folder X" check reads `ShowsSearchResults`, not `IsSearchTab`.
+- **Tree opens.** Every tree open goes through `MainWindow.OpenFromTree` → `MainViewModel.OpenPathAsync(path,
+  pathChecked)`; `_treeOpen` is `(Tab, Path, Task Open, Task PathChecked)`. The tree's own open holds Enter (and a
+  click on its row) only while it checks the path (up to 2.5 s); then only the active tab's `IsOpening(path)` decides.
+  Keep `pathChecked` before `NavigateOrSpawnIfLockedAsync`. Never test `_treeOpen.Open.IsCompleted` alone (a cancelled
+  listing can stay stuck ~20 s in a share call), and add no per-tab open counter (`OpensStarted` was tried and
+  removed). Tree Ctrl+V on the 'Loading...' row says "Open a folder first".
+- **Held keys.** An auto-repeat of a key a TabbedTo control keeps is swallowed (a button clicks on every Enter
+  KeyDown: a held Enter on toolbar Paste pasted ~30 times a second). Every dialog with an IsDefault button hooks
+  `PreviewKeyDown += KeyRouting.IgnoreHeldEnter` (ConfirmAction, ConflictResolution, TextPrompt, BatchRename,
+  AdvancedSearch, Settings, Update); a new one adds the same line.
+- **Note writes.** `Commit` always sets `_stored` (SetNote changes the store's memory even when the file write fails),
+  and `_unwritten` records a failed write. `IsDirty` = the text differs, or `WriteStillDue` (`_unwritten`,
+  `HasUnsavedChanges`, and the store still holds what the box committed); never `_unwritten` alone, or a replaced
+  file's old note is written over the one that moved in. A clean box re-reads the store on `ShowFor(same)` when its
+  note changed (a Replace move onto the item). A `SetNote` that changes nothing returns `!_unsaved || SaveLocked()`,
+  not true (r4-1: a cleared note whose write failed came back on the next start).
+- **Preview retry.** A stand-in preview (read failed, no bitmap, PDF or video without a thumbnail, 'Contents
+  inaccessible') sets `FilePreviewData.IsFallback`, and `RetryOnReload` clears the key. PreviewService helpers that
+  read the file take `ref bool readFailed`.
+- **Folder moves.** Never loop the one-pair follow over a batch: the first pair's load sets `_loadingPath` before its
+  await and the next pair moves it again (01→02, 02→03 sent a tab in 01 on to 03). `FollowRenamedFolder(old, new)`
+  stays a one-pair wrapper (the harness finds it by name: give no overload that name). `AfterFolderRenames` takes
+  `TabsInside` for all pairs first and no longer returns when nothing was released (r2-9). A retarget remaps
+  `_loadingSelectPaths` whether or not it restarts the open; a restart passes `continuedOpen: _loadingAddressEdit`.
+- **A replaced list is never a same-selection reload** (r8-2). `_lastSynced` is cleared at a tab switch and in
+  `OnTabFolderNavigated`, so the selection of another listing is always scrolled into view, even when its path or the
+  selected item's path equals what was shown (Open Containing Folder on a result in the scope folder of a search tab
+  whose open failed). This relies on the order inside `LoadFolderAsync`: the landing sets the selection (queuing the
+  sync at Loaded priority), then raises FolderNavigated, then the sync runs. If that order changes, add
+  `ListReplacedCount` to the `_lastSynced` key instead.
+
+**Known gaps**
+- Selection: offsets are panel units, so a pane resize or thumbnail-size change while a tab is hidden restores a
+  slightly wrong position; grouped lists not verified. A quick-filter change typed during a reload decides what stays
+  selected.
+- Reloads: after a retarget, `SelectedItem(s)` keep old paths until the other open ends (a session save can write an
+  old SelectedPath). A file another program replaces with the same size and mtime keeps its old preview until F5 or a
+  selection change. A note typed for an item another program renames is saved under its old path (like tags). Exit
+  retries only the box's own text, not other unsaved tags.
+- Keys and targets: arrow keys in the inactive pane's list do not update the preview; chrome of the inactive pane
+  reached by Tab sends folder keys (Ctrl+V/A/Z, Backspace) to the active pane. Untested: the `IsInThisWindow` guards
+  (defensive: WPF does not route menu keys to the window), the repeat rule on built-ins and custom shortcuts, four of
+  the `IgnoreHeldEnter` hooks, real OS key repeat, and the captured pane of Open, Advanced Search and Folder Size.
+- Dialogs: Batch Rename shows no progress (a dropped share can hold the modal dialog for minutes). When Windows ends
+  the session WPF skips Closing, so a rename or delete still running finishes unseen by MainViewModel. Duplicate
+  Finder also refuses Close during its Recycle Bin check (up to 2.5 s). Only `dialogbusy` tests the dialogs.
+
+**Pre-existing, not fixed (candidates for 1.3.7)**
+- r1-7: Swap says it swapped, but leaves both panes on one folder when one side fails to open.
+- r1-11: Ctrl+Z right after a batch rename, while tabs are still following the renamed folders: a tab not yet there
+  keeps its watcher (the undo fails) or is left on a vanished path (r2-9 may cover this case; untested).
+- r1-12: Duplicate Finder cleanup leaves deleted files listed in open search-result tabs.
+- r2-3: a tab that follows its folder's rename or move comes back with nothing selected, scrolled to the top.
+- r2-7: a typed, tree, sidebar or favorite open on a slow share lands after a newer open made in the same tab during
+  its path check, and replaces it.
+- r3-2: a Replace move of a file with no note or tag leaves the replaced file's note and tag on the new file.
+- r5-1: an address typed while 'Open nearest folder' checks the parents is closed when the parent opens (Open
+  Containing Folder has the same gap).
+- r5-4: with synced navigation, the mirror open in the other pane closes an address being typed there.
+- r7-3: after a failed open from a search tab, any reload that reaches it (F5, a copy into its folder, Show hidden
+  files) replaces the results with the folder; list or toolbar Ctrl+V there pastes into the scope folder.
+- r8-1: Open Containing Folder in a search tab whose open has failed replaces the results instead of opening a new tab
+  (the command checks `IsSearchTab`, not `ShowsSearchResults`).
+- r9-1: in that same state, list Ctrl+V, toolbar Paste, New Folder, New Text File and drops on the results write into
+  the scope folder the tab does not show (the tree's Ctrl+V refuses since r7-1). r7-3, r8-1 and r9-1 share one cause:
+  after a failed open from search results `IsSearchTab` is false while the list still shows them; one fix (commands
+  read `ShowsSearchResults`, or a failed open restores the search state) would close all three.
+- r8-3: Up into a parent that does not list the child (a hidden folder with Show hidden files off, or a child deleted
+  meanwhile) keeps the old scroll position with nothing selected, instead of starting at the top
+  (`hasExplicitSelection` reflects what was asked for, not what was found).
+- Also: a reload with nothing selected while Details is scrolled to its end jumps to the last folder row; a queue
+  conflict dialog owned by Batch Rename (`GetActiveOwnerWindow`) closes with it: a decision nobody made.
+
+**Harness**
+- New modes, all in `runall.sh`: `tabselect` (selection, offsets and focus across tab switches, closes, background
+  copies and restored tabs; clicks during a reload; same-selection reloads), `reloadkeep` (address, note and preview
+  through a reload; note saves and failed writes; locked-file preview retry), `thumbjobs` (holds ThumbnailService's
+  slots so a warm cache hides nothing), `targetcapture` (captured targets), `keyscope` (key scopes, tree keys, held
+  Enter, tree opens, commands refused while running, pane activation) and `dialogbusy` (Batch Rename and Duplicate
+  Finder while busy, through services swapped by reflection).
+- Extended: `targetrefresh` (F5 order, tab list changes, closed tabs), `renamewatched` (AS7, r2-9), `tagfollow` (a
+  batch shifting folder names, and its undo), `viewswitch`, `smallfixes` (clipboard held as a cut's move ends).
+  `WaitMoveFinished` waits until the job leaves `_cutPastesRunning`, not a fixed 700 ms: a check that reads
+  `_activeCutPaths` or the clipboard after a cut-paste waits that way.
+- The harness reaches private members by name (`FollowRenamedFolder`, `AfterFolderRenames`, `ReleaseWatchersInside`,
+  `ApplyMarqueeSelection`, `MarkTreeSelectionByUser`, `_treeOpen`, `_cutPastesRunning`, `_concurrencyGate`, the two
+  services): update it when renaming them. Do not type while `keyscope` runs; it can abort at K2 with
+  CLIPBRD_E_CANT_OPEN when another program holds the clipboard (rerun).
+- Run order: `keyscope` leaves a dual-pane session with the right pane active, and `viewswitch` (and other modes that
+  use `Vm.ActiveTab` with the left pane control) then fails with 0 rows. Delete `bin/Debug/Data/sessions.json` before
+  single-mode runs; `runall.sh` clears it only at the start and before `targetrefresh`.
+- `targetrefresh`'s 1.3.5 setup check "the offline tab is still waiting for the share" fails when `\\192.0.2.1`
+  answers fast on the machine; not a 1.3.6 regression.
+- Two real-input checks failed once in a full run and passed every time alone (treeperf 5/5, dropresult 3/3, once
+  right after `keyscope`): treeperf "a folder picked earlier does not take the highlight back" (WPF's own recycled-row
+  handling, first mode of the run) and dropresult "Orbit's own queue moved both files" (real mouse drag). Rerun the
+  mode alone before hunting.
+
+**Tests:** 539 unit tests pass (431 at 1.3.5); `runall.sh`: 31 modes, 508 PASS, 0 FAIL. New:
+`ListSelectionRulesTests`, `ItemNoteEditorTests`, `KeyRoutingTests`, `WorkspaceRefreshTests`, `TabThumbnailJobsTests`;
+Phase2, Phase3, PathValidator, RenameAndPreviewSpeed, SessionPersistence and TagsAndAffectedTabs tests extended. Each
+new test and harness check was checked to fail without its fix, except those the notes call guards. Version bump is
+release work: `<Version>` in `Directory.Build.props` only.
+
 ## 2026-12-10 (after 1.3.4) — Batch 0 + safety batch 1.3.5: drops, file identity, links, deletes, names
 
 From the review plan: Batch 0 (CH3 harness + CI, X1 drops) and the data-safety items SE1, DA3, GX1, DA6, DA8, CH6.

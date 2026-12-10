@@ -46,6 +46,17 @@ public partial class BrowserPaneViewModel : ObservableObject, IDisposable
         _onTabItemsLoaded = onTabItemsLoaded;
     }
 
+    partial void OnActiveTabChanged(BrowserTabViewModel? oldValue, BrowserTabViewModel? newValue)
+    {
+        // Switching tabs ends an address edit, as losing the focus does. The address box's focus handler runs only
+        // after the switch, on the tab entered, so the tab left kept an open box with its stale text.
+        if (oldValue is { IsAddressEditing: true })
+        {
+            oldValue.AddressInputText = oldValue.CurrentPath;
+            oldValue.IsAddressEditing = false;
+        }
+    }
+
     [RelayCommand]
     public void Activate()
     {
@@ -224,24 +235,57 @@ public partial class BrowserPaneViewModel : ObservableObject, IDisposable
         Tabs.Move(oldIndex, newIndex);
     }
 
-    public async Task<bool> NavigateActiveOrSpawnIfLockedAsync(string targetPath)
+    public Task<bool> NavigateActiveOrSpawnIfLockedAsync(string targetPath) => NavigateOrSpawnIfLockedAsync(ActiveTab, targetPath);
+
+    /// <summary>
+    /// Opens the folder in the tab the user acted in, even if another tab became active meanwhile, or in a new tab when
+    /// that tab is locked to another folder tree (or there is none). A tab closed meanwhile opens nothing.
+    /// </summary>
+    public Task<bool> NavigateOrSpawnIfLockedAsync(BrowserTabViewModel? tab, string targetPath) =>
+        NavigateOrSpawnIfLockedAsync(tab, targetPath, tab?.OpenAddressEdit);
+
+    /// <param name="addressEditAtRequest">
+    /// The tab's address edit when the user asked for this open (<see cref="BrowserTabViewModel.OpenAddressEdit"/> read
+    /// then): the path was checked first, and an edit begun meanwhile stays when the folder lands.
+    /// </param>
+    public async Task<bool> NavigateOrSpawnIfLockedAsync(BrowserTabViewModel? tab, string targetPath, int? addressEditAtRequest)
     {
-        if (ActiveTab is null)
+        if (tab is null)
         {
-            await NewTabAsync(targetPath);
+            await OpenInNewTabAsync(targetPath);
             return true;
         }
+
+        if (tab.IsClosed)
+            return false;
 
         // If tab is locked to a root path and user navigates outside that subtree, open in a new tab
-        if (ActiveTab.IsLocked &&
-            !string.IsNullOrWhiteSpace(ActiveTab.LockedRootPath) &&
-            !PathValidator.IsSameOrSubPath(ActiveTab.LockedRootPath, targetPath))
+        if (tab.IsLocked &&
+            !string.IsNullOrWhiteSpace(tab.LockedRootPath) &&
+            !PathValidator.IsSameOrSubPath(tab.LockedRootPath, targetPath))
         {
-            await NewTabAsync(targetPath);
+            await OpenInNewTabAsync(targetPath);
             return true;
         }
 
-        return await ActiveTab.NavigateAsync(targetPath);
+        return await tab.NavigateAsync(targetPath, addressEditAtRequest);
+    }
+
+    /// <summary>
+    /// A new tab on <paramref name="path"/>, selecting <paramref name="selectPathAfterLoad"/> after its one load; returns
+    /// the tab, so callers need not read ActiveTab again after the await. Unlike <see cref="NewTabAsync"/> (the user's
+    /// own new tab) it activates the pane only while it is still the active one: a command that awaited first must not
+    /// take the activation back from a pane the user has moved to.
+    /// </summary>
+    public async Task<BrowserTabViewModel> OpenInNewTabAsync(string path, string? selectPathAfterLoad = null)
+    {
+        if (IsActivePane)
+            Activate();
+        var tab = CreateTabInstance();
+        Tabs.Add(tab);
+        ActiveTab = tab;
+        await tab.NavigateAsync(path, recordHistory: false, selectPathAfterLoad);
+        return tab;
     }
 
     public void NextTab()

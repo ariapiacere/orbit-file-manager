@@ -9,7 +9,7 @@ mkdir -p out
 DATA=bin/Debug/Data
 # Start from an empty session: panes and tabs left by single-mode runs must not leak into the first tests.
 rm -f "$DATA/sessions.json" "$DATA/sessions.json.bak"
-for m in treeperf smallfixes search renameperf previewperf copyperf movewatched movefallback closeprompt queuebar clipboard newfolder targetrefresh renamewatched tagfollow renamejump drives fitcolumns favdock viewswitch tiles listkeys dropresult pathsafety; do
+for m in treeperf smallfixes reloadkeep search renameperf previewperf copyperf movewatched movefallback closeprompt queuebar clipboard newfolder targetrefresh targetcapture thumbjobs renamewatched tagfollow dialogbusy renamejump drives fitcolumns favdock viewswitch tabselect tiles listkeys keyscope dropresult pathsafety; do
   # targetrefresh needs its offline tab to be the only one probing the share: start it from an empty session.
   [ "$m" = targetrefresh ] && rm -f "$DATA/sessions.json" "$DATA/sessions.json.bak"
   HARNESS_TIMEOUT_S=400 timeout 430 ./bin/Debug/OrbitHarness.exe $m "$(pwd)/out" > "out/reg-$m.log" 2>&1

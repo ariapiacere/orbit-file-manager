@@ -1,5 +1,6 @@
 using OrbitFileManager.Services;
 using OrbitFileManager.Services.Search;
+using OrbitFileManager.Utilities;
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
@@ -20,6 +21,7 @@ public partial class AdvancedSearchDialog : Window
         bool useDarkTitleBar)
     {
         InitializeComponent();
+        PreviewKeyDown += KeyRouting.IgnoreHeldEnter; // a held Enter does not press the default button
         _searchService = searchService;
         _presets = _searchService.LoadPresets();
         PresetsCombo.ItemsSource = _presets;

@@ -1,7 +1,9 @@
+using CommunityToolkit.Mvvm.Input;
 using OrbitFileManager.Controls;
 using OrbitFileManager.Models;
 using OrbitFileManager.Services;
 using OrbitFileManager.Services.Settings;
+using OrbitFileManager.Utilities;
 using OrbitFileManager.ViewModels;
 using System.ComponentModel;
 using System.IO;
@@ -416,13 +418,63 @@ public partial class MainWindow : Window
         {
             // Clicking the selected folder again opens it again (the tab may have moved on since); the selection
             // does not change, so nothing else would.
-            if (!string.Equals(_viewModel.ActiveTab?.CurrentPath, node.FullPath, StringComparison.OrdinalIgnoreCase))
-                _ = _viewModel.NavigateToPathAsync(node.FullPath);
+            _ = OpenTreeFolderAsync(node);
             return;
         }
 
         MarkTreeSelectionByUser();
     }
+
+    /// <summary>
+    /// Opens a folder of the tree in the active tab (a locked tab opens it in a new tab): Enter on a tree row, and a click
+    /// on the row already highlighted. Nothing happens while the tab shows that folder (a search tab rooted at it shows
+    /// its results, not the folder, also once an open from them has failed), unless it could not be shown there (then it
+    /// is tried again) or the tab is on its way to another folder. Nothing happens either while that folder is still
+    /// being opened (arrow keys open a row at once, and the user then presses Enter): opening it again would start a slow
+    /// share's listing over, and a locked tab would get a second new tab. Once the open has reached a tab, only the
+    /// active tab tells: an open it has moved on from (or a new tab closed since) is over, even while its cancelled
+    /// listing is still stuck on a share that does not answer, and the row opens again.
+    /// </summary>
+    private Task OpenTreeFolderAsync(FolderTreeNodeViewModel? node)
+    {
+        if (node is null || string.IsNullOrEmpty(node.FullPath))
+            return Task.CompletedTask;
+
+        if (_viewModel.ActiveTab is { } tab)
+        {
+            bool shown = !tab.ShowsSearchResults && !tab.IsUnavailable && !tab.IsOpeningAnotherFolder &&
+                         PathValidator.PathsEqual(tab.CurrentPath, node.FullPath);
+            // The tree's own open counts only while it checks the path, whatever else the tab opens meanwhile (an earlier
+            // row's open landing, Backspace); once it reaches a tab, that tab tells whether it still lists the folder.
+            bool opening = tab.IsOpening(node.FullPath) ||
+                           (!_treeOpen.PathChecked.IsCompleted && !_treeOpen.Open.IsCompleted && ReferenceEquals(_treeOpen.Tab, tab) &&
+                            PathValidator.PathsEqual(_treeOpen.Path, node.FullPath));
+            if (shown || opening)
+                return Task.CompletedTask;
+        }
+
+        return OpenFromTree(node.FullPath);
+    }
+
+    // The tree's latest open, the tab it was asked from, and whether it has checked the path yet: before it reaches a
+    // tab, the open checks whether the path is a file, which takes up to 2.5 s on a share that does not answer.
+    private (BrowserTabViewModel? Tab, string Path, Task Open, Task PathChecked) _treeOpen =
+        (null, string.Empty, Task.CompletedTask, Task.CompletedTask);
+
+    private Task OpenFromTree(string path)
+    {
+        BrowserTabViewModel? tab = _viewModel.ActiveTab;
+        // Made before the open: a check answered at once (a share known to be offline) reaches the tab inside the call.
+        var pathChecked = new TaskCompletionSource();
+        Task open = _viewModel.OpenPathAsync(path, () => pathChecked.TrySetResult());
+        _treeOpen = (tab, path, open, pathChecked.Task);
+        return open;
+    }
+
+    /// <summary>The tree row a key was pressed on, or the highlighted one.</summary>
+    private FolderTreeNodeViewModel? TreeNodeAt(DependencyObject? source) =>
+        FindVisualAncestor<TreeViewItem>(source)?.DataContext as FolderTreeNodeViewModel
+        ?? FolderTreeView.SelectedItem as FolderTreeNodeViewModel;
 
     private void FolderTree_PreviewKeyDown(object sender, KeyEventArgs e)
     {
@@ -437,7 +489,7 @@ public partial class MainWindow : Window
 
         _treeSelectionByUser = false;
         if (e.NewValue is FolderTreeNodeViewModel node && !string.IsNullOrWhiteSpace(node.FullPath))
-            _ = _viewModel.NavigateToPathAsync(node.FullPath);
+            _ = OpenFromTree(node.FullPath);
     }
 
     private static T? FindVisualAncestor<T>(DependencyObject? element) where T : DependencyObject
@@ -475,15 +527,90 @@ public partial class MainWindow : Window
         }
     }
 
+    // ─── Keys ──────────────────────────────────────────────────────────────────
+    // Keys act on the active pane. After a mouse click on a button, a tab or a sidebar entry they still act on its file
+    // list (the click leaves keyboard focus on the button, and Enter must not click toolbar Paste a second time); a
+    // control reached with Tab or the arrow keys gets Enter. See KeyRouting for which control keeps which key.
+
+    private bool _navigationKeyDown;                // a Tab or arrow key is being handled right now
+    private IInputElement? _focusedByNavigationKey; // the element such a key moved focus to, while it keeps focus
+
+    private void NoteNavigationKey(Key key, ModifierKeys modifiers)
+    {
+        bool navigation = (key is Key.Tab or Key.Left or Key.Right or Key.Up or Key.Down or Key.Home or Key.End or Key.PageUp or Key.PageDown) &&
+                          (modifiers & (ModifierKeys.Control | ModifierKeys.Alt)) == 0;
+        _navigationKeyDown = navigation;
+        // WPF moves focus for Tab and the arrow keys while it handles this same key; done by the time this runs.
+        if (navigation)
+            Dispatcher.BeginInvoke(() => _navigationKeyDown = false, System.Windows.Threading.DispatcherPriority.Input);
+    }
+
+    private void Window_PreviewMouseDown(object sender, MouseButtonEventArgs e)
+    {
+        // A click hands the keys back to the file list, also while an arrow key auto-repeats.
+        _navigationKeyDown = false;
+        _focusedByNavigationKey = null;
+    }
+
+    private void Window_PreviewGotKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e)
+    {
+        // A trip through a menu or other popup changes neither: Escape brings focus back to the control it opened from.
+        if (!IsInThisWindow(e.NewFocus))
+            return;
+
+        if (_navigationKeyDown)
+            _focusedByNavigationKey = e.NewFocus;
+        else if (!ReferenceEquals(e.NewFocus, _focusedByNavigationKey) || IsInThisWindow(e.OldFocus))
+            _focusedByNavigationKey = null; // moved by a click or by code; coming back from a dialog or another window keeps it
+
+        // Focus moved into a file list from elsewhere in this window (Tab, or code): that pane is the one keys act on now,
+        // as after a click in it. Not when focus only comes back (from a dialog, a menu, another window) or moves between
+        // one pane's lists (a tab or view switch), and never per key: a click on the other pane's empty space makes that
+        // pane active while focus stays in this list, and the keys then act there.
+        foreach (BrowserPaneControl pane in new[] { LeftPaneControl, RightPaneControl })
+        {
+            if (pane.ContainsFileListElement(e.NewFocus) &&
+                e.OldFocus is DependencyObject old && !ReferenceEquals(old, this) && IsInThisWindow(old) &&
+                !pane.ContainsFileListElement(old))
+            {
+                pane.MakeActivePane();
+            }
+        }
+    }
+
+    private bool IsInThisWindow(object? element) =>
+        element is DependencyObject d && PresentationSource.FromDependencyObject(d) is { } source && ReferenceEquals(source.RootVisual, this);
+
+    private KeyScope ClassifyKeyScope(DependencyObject? source)
+    {
+        if (source is TextBoxBase || Keyboard.FocusedElement is TextBoxBase)
+            return KeyScope.Text;
+        if (LeftPaneControl.ContainsFileListElement(source) || RightPaneControl.ContainsFileListElement(source))
+            return KeyScope.FileList;
+        if (ReferenceEquals(FindVisualAncestor<TreeView>(source), FolderTreeView))
+            return KeyScope.Tree;
+        return source is not null && ReferenceEquals(source, _focusedByNavigationKey) ? KeyScope.TabbedTo : KeyScope.Clicked;
+    }
+
     /// <remarks>
     /// Every key this handles is marked handled before its first await: once the handler yields, the key routes on
     /// at once, and an unhandled key would reach the focused list or tree (and anything bound to it) as well.
+    /// A held key does its action once (the repeats are handled and do nothing), except Ctrl+Tab, Ctrl+Shift+Tab,
+    /// Alt+Left/Right/Up and Backspace.
     /// </remarks>
     private async void Window_PreviewKeyDown(object sender, KeyEventArgs e)
     {
         ModifierKeys mods = Keyboard.Modifiers;
         Key key = e.Key == Key.System ? e.SystemKey : e.Key;
-        bool inTextBox = Keyboard.FocusedElement is TextBoxBase;
+        NoteNavigationKey(key, mods);
+
+        // A menu or other popup keeps its keys: Enter runs the menu item, not the list's selection.
+        if (!IsInThisWindow(e.OriginalSource))
+            return;
+
+        var source = e.OriginalSource as DependencyObject;
+        KeyScope scope = ClassifyKeyScope(source);
+        bool inTextBox = scope == KeyScope.Text;
 
         // 1. Evaluate user-customizable shortcuts first (Data/shortcuts.json)
         bool isTypingKeyInTextBox = inTextBox &&
@@ -494,6 +621,8 @@ public partial class MainWindow : Window
             if (_shortcutService.MatchShortcut(mods, key) is { } customAction && Enum.IsDefined(customAction))
             {
                 e.Handled = true;
+                if (e.IsRepeat)
+                    return;
                 await ExecuteShortcutActionAsync(customAction);
                 return;
             }
@@ -509,11 +638,14 @@ public partial class MainWindow : Window
                     e.Handled = true;
                     return;
                 case Key.L:
-                    _viewModel.BeginAddressEdit();
                     e.Handled = true;
+                    if (!e.IsRepeat)
+                        _viewModel.BeginAddressEdit();
                     return;
                 case Key.N:
                     e.Handled = true;
+                    if (e.IsRepeat)
+                        return;
                     await _viewModel.CreateNewFileAsync();
                     return;
             }
@@ -528,10 +660,14 @@ public partial class MainWindow : Window
                     return;
                 case Key.N:
                     e.Handled = true;
+                    if (e.IsRepeat)
+                        return;
                     await _viewModel.CreateNewFolderAsync();
                     return;
                 case Key.C:
                     e.Handled = true;
+                    if (e.IsRepeat)
+                        return;
                     await _viewModel.CopyFullPathAsync();
                     return;
             }
@@ -553,12 +689,14 @@ public partial class MainWindow : Window
                     await _viewModel.NavigateUpAsync();
                     return;
                 case Key.D:
-                    _viewModel.BeginAddressEdit();
                     e.Handled = true;
+                    if (!e.IsRepeat)
+                        _viewModel.BeginAddressEdit();
                     return;
                 case Key.Enter:
-                    _viewModel.ShowProperties();
                     e.Handled = true;
+                    if (!e.IsRepeat)
+                        _viewModel.ShowProperties();
                     return;
             }
         }
@@ -566,6 +704,8 @@ public partial class MainWindow : Window
         if (mods == ModifierKeys.None && key == Key.F5)
         {
             e.Handled = true;
+            if (e.IsRepeat)
+                return;
             await _viewModel.RefreshAsync();
             return;
         }
@@ -573,65 +713,95 @@ public partial class MainWindow : Window
         if (inTextBox)
             return;
 
-        if (mods == ModifierKeys.Control)
+        // 3. Keys for the file list (Enter, Delete, F2, Ctrl+C/X/V/A/Z, Backspace), unless the focused control keeps them.
+        KeyAction action = KeyRouting.ForListKey(scope, mods, key, e.IsRepeat);
+        if (action == KeyAction.PassThrough)
+            return;
+
+        e.Handled = true;
+        if (action == KeyAction.Swallow)
+            return;
+        await RunListKeyAsync(action, scope, source);
+    }
+
+    private async Task RunListKeyAsync(KeyAction action, KeyScope scope, DependencyObject? source)
+    {
+        switch (action)
         {
-            switch (key)
-            {
-                case Key.C:
-                    e.Handled = true;
-                    await _viewModel.CopySelectedAsync();
+            case KeyAction.OpenSelected:
+                await _viewModel.OpenSelectedAsync();
+                return;
+            case KeyAction.OpenTreeFolder:
+                await OpenTreeFolderAsync(TreeNodeAt(source));
+                return;
+            case KeyAction.Delete:
+                await _viewModel.DeleteToRecycleBinAsync();
+                return;
+            case KeyAction.DeletePermanently:
+                await _viewModel.DeletePermanentlyAsync();
+                return;
+            case KeyAction.Rename:
+                // The rename refreshes its folder after renaming; until then the list shows the old name, and a second F2
+                // would rename an item that is gone.
+                await RunOnceAsync(_viewModel.RenameSelectedCommand, "A rename is still running.");
+                return;
+            case KeyAction.NavigateUp:
+                await _viewModel.NavigateUpAsync();
+                return;
+            case KeyAction.Copy:
+                await _viewModel.CopySelectedAsync();
+                return;
+            case KeyAction.Cut:
+                await _viewModel.CutSelectedAsync();
+                return;
+            case KeyAction.Paste:
+                // In the tree, Ctrl+V pastes into the folder on screen only if it is the one highlighted there (a search
+                // tab rooted at it shows its results, not the folder, also once an open from them has failed). The
+                // "Loading..." row of a folder being listed is no folder: Enter on it opens nothing.
+                if (scope == KeyScope.Tree && TreeNodeAt(source) is var node &&
+                    (node is null || string.IsNullOrEmpty(node.FullPath) ||
+                     _viewModel.ActiveTab is not { IsOpeningAnotherFolder: false, ShowsSearchResults: false } tab ||
+                     !PathValidator.PathsEqual(tab.CurrentPath, node.FullPath)))
+                {
+                    _viewModel.StatusMessage = node is null || string.IsNullOrEmpty(node.FullPath)
+                        ? "Nothing pasted. Open a folder first, then paste."
+                        : $"Nothing pasted. The tab does not show '{node.Name}': press Enter to open it, then paste.";
                     return;
-                case Key.X:
-                    e.Handled = true;
-                    await _viewModel.CutSelectedAsync();
-                    return;
-                case Key.V:
-                    e.Handled = true;
-                    await _viewModel.PasteAsync();
-                    return;
-                case Key.A:
-                    _viewModel.SelectAll();
-                    e.Handled = true;
-                    return;
-                case Key.Z:
-                    if (_viewModel.CanUndoBatchRename)
-                    {
-                        e.Handled = true;
-                        await _viewModel.UndoLastBatchRenameAsync();
-                        return;
-                    }
-                    break;
-            }
-        }
-        else if (mods == ModifierKeys.Shift && key == Key.Delete)
-        {
-            e.Handled = true;
-            await _viewModel.DeletePermanentlyAsync();
-        }
-        else if (mods == ModifierKeys.None)
-        {
-            switch (key)
-            {
-                case Key.F2:
-                    e.Handled = true;
-                    await _viewModel.RenameSelectedAsync();
-                    return;
-                case Key.Delete:
-                    e.Handled = true;
-                    await _viewModel.DeleteToRecycleBinAsync();
-                    return;
-                case Key.Enter:
-                    e.Handled = true;
-                    await _viewModel.OpenSelectedAsync();
-                    return;
-                case Key.Back:
-                    e.Handled = true;
-                    await _viewModel.NavigateUpAsync();
-                    return;
-            }
+                }
+                await _viewModel.PasteAsync();
+                return;
+            case KeyAction.SelectAll:
+                _viewModel.SelectAll();
+                return;
+            case KeyAction.UndoBatchRename:
+                await RunOnceAsync(_viewModel.UndoLastBatchRenameCommand, MainViewModel.UndoStillRunningMessage, "Nothing to undo.");
+                return;
         }
     }
 
+    /// <summary>
+    /// Runs a command the way its toolbar button and menu item do: not a second time while it still runs. A second
+    /// Ctrl+Z pressed during an undo used to start another undo, which found nothing left and failed.
+    /// </summary>
+    private async Task RunOnceAsync(IAsyncRelayCommand command, string stillRunningMessage, string? cannotRunMessage = null)
+    {
+        if (command.IsRunning)
+        {
+            _viewModel.StatusMessage = stillRunningMessage;
+            return;
+        }
+
+        if (command.CanExecute(null))
+            await command.ExecuteAsync(null);
+        else if (cannotRunMessage is not null)
+            _viewModel.StatusMessage = cannotRunMessage;
+    }
+
+    /// <remarks>
+    /// The tools go through their commands (<see cref="RunOnceAsync"/>), as their toolbar buttons and menu items do. A
+    /// second Ctrl+M while the last batch rename still reloads its folder planned against the old names, and Apply then
+    /// failed. New tabs, reopened tabs and the toggles act on every press.
+    /// </remarks>
     private async Task ExecuteShortcutActionAsync(OrbitShortcutAction action)
     {
         switch (action)
@@ -653,10 +823,10 @@ public partial class MainWindow : Window
                 GetActivePaneControl().GetActiveListView().Focus();
                 return;
             case OrbitShortcutAction.BatchRename:
-                await _viewModel.OpenBatchRenameAsync();
+                await RunOnceAsync(_viewModel.OpenBatchRenameCommand, "The last batch rename is still finishing.");
                 return;
             case OrbitShortcutAction.AdvancedSearch:
-                await _viewModel.OpenAdvancedSearchAsync();
+                await RunOnceAsync(_viewModel.OpenAdvancedSearchCommand, "Advanced Search is still opening.");
                 return;
             case OrbitShortcutAction.QuickFilter:
                 _viewModel.FocusQuickFilter();
@@ -671,13 +841,13 @@ public partial class MainWindow : Window
                 _viewModel.ToggleSidebar();
                 return;
             case OrbitShortcutAction.DuplicateFinder:
-                await _viewModel.OpenDuplicateFinderAsync();
+                await RunOnceAsync(_viewModel.OpenDuplicateFinderCommand, "The Duplicate File Finder is still running.");
                 return;
             case OrbitShortcutAction.FolderSizeAnalyzer:
-                await _viewModel.OpenFolderSizeAnalyzerAsync();
+                await RunOnceAsync(_viewModel.OpenFolderSizeAnalyzerCommand, "The Folder Size Analyzer is still running.");
                 return;
             case OrbitShortcutAction.CalculateChecksums:
-                _ = _viewModel.OpenChecksumToolAsync();
+                await RunOnceAsync(_viewModel.OpenChecksumToolCommand, "The checksum calculator is still running.");
                 return;
             default:
                 return;
@@ -711,6 +881,10 @@ public partial class MainWindow : Window
         SaveWindowAndSession();
         _viewModel.Dispose();
     }
+
+    // The user clicked away from the note box (or another window took the focus): save what was typed to its item now,
+    // so a crash cannot lose it.
+    private void NoteTextBox_LostKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e) => _viewModel.CommitNote();
 
     /// <summary>
     /// Saves window placement, panel widths and the open tabs. Called on close and when Windows signs out, restarts

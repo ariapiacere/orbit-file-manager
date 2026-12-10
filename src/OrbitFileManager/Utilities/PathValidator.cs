@@ -298,6 +298,44 @@ public static class PathValidator
         return normalizedTarget.StartsWith(sourceWithSep, StringComparison.OrdinalIgnoreCase);
     }
 
+    /// <summary>
+    /// Where <paramref name="path"/> is now that the folder <paramref name="oldRoot"/> was renamed or moved to
+    /// <paramref name="newRoot"/>: the same place inside it. Null when the path is neither that folder nor inside it.
+    /// Names are kept exactly as they are.
+    /// </summary>
+    public static string? MovedPath(string? path, string oldRoot, string newRoot)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !IsSameOrSubPath(oldRoot, path))
+            return null;
+
+        string from = NormalizePath(oldRoot);
+        string rest = NormalizePath(path)[from.Length..].TrimStart(Path.DirectorySeparatorChar);
+        string to = NormalizePath(newRoot);
+        return rest.Length == 0 ? to : Path.Join(to, rest);
+    }
+
+    /// <summary>
+    /// Where <paramref name="path"/> is now that several folders were renamed or moved at once (a batch rename): the
+    /// closest moved folder at or above it decides, as for tags and notes (MetadataStoreService.MovePaths).
+    /// The path is moved once, so in a batch that shifts names along (01 to 02, 02 to 03) or swaps two, a place inside 01
+    /// goes to 02 and not on to 03. Null when no moved folder contains it. Names are kept exactly as they are.
+    /// </summary>
+    public static string? MovedPath(string? path, IEnumerable<(string From, string To)> moves)
+    {
+        string? moved = null;
+        int closest = -1;
+        foreach (var (from, to) in moves)
+        {
+            int depth = NormalizePath(from).Length;
+            if (depth > closest && MovedPath(path, from, to) is { } candidate)
+            {
+                moved = candidate;
+                closest = depth;
+            }
+        }
+        return moved;
+    }
+
     public static string? GetParentDirectoryPath(string? currentPath)
     {
         string normalized = NormalizePath(currentPath);
