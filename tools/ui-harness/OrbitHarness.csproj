@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- In-process UI regression harness. Not part of OrbitFileManager.sln, so releases do not build it. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <!-- Same framework as the app (Directory.Build.props); the output folder leaves it out, so scripts keep one path. -->
+    <TargetFramework>$(OrbitTargetFramework)</TargetFramework>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <PlatformTarget>x64</PlatformTarget>
+    <StartupObject>OrbitHarness.Program</StartupObject>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\OrbitFileManager\OrbitFileManager.csproj" />
+  </ItemGroup>
+  <!-- portable.txt next to the exe keeps the app's settings, sessions and favorites in bin\...\Data: the harness
+       must never read or change the Orbit data of the person running it (%LOCALAPPDATA%\OrbitFileManager). -->
+  <Target Name="KeepHarnessDataPortable" AfterTargets="Build">
+    <Touch Files="$(OutDir)portable.txt" AlwaysCreate="true" />
+  </Target>
+</Project>

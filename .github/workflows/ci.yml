@@ -1,0 +1,29 @@
+name: CI
+
+# Builds and tests every push to main and every pull request. The UI harness (tools/ui-harness) needs an interactive
+# desktop and real input, so CI only checks that it still compiles; run it locally with tools/ui-harness/runall.sh.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      # global.json pins the .NET 8 SDK: the runner also has newer SDKs, which would compile with a newer C# version.
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+      - name: Build
+        run: dotnet build OrbitFileManager.sln -c Release --nologo -warnaserror
+      # Tests with wall-clock budgets (Category=Timing) run in release.ps1 on a real PC, not on shared CI machines.
+      - name: Test
+        run: dotnet test OrbitFileManager.sln -c Release --no-build --nologo --filter "Category!=Timing"
+      - name: Build UI harness
+        run: dotnet build tools/ui-harness/OrbitHarness.csproj -c Debug --nologo -warnaserror
